@@ -1,4 +1,4 @@
-import type { FilterOptions, BookmarkSortBy } from '../../types/index';
+import type { Bookmark, FilterOptions, BookmarkSortBy } from '../../types/index';
 import { computeFilteredBookmarks, type FilterStateSlice } from '../selectors/filteredBookmarksSelector';
 
 const FILTER_INPUT_KEYS = new Set([
@@ -87,7 +87,7 @@ export function createFilterActions(
       });
     },
 
-    getFilteredBookmarks: () => {
+    getFilteredBookmarks: (): Bookmark[] => {
       return get().filteredBookmarks;
     },
 

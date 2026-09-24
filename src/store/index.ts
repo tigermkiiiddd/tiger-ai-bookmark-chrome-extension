@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { devtools, persist } from 'zustand/middleware';
-import type { Bookmark, Tag, Category, Settings, FilterOptions, AIAnalysisResult, BatchResult, TagSuggestion, CategorySuggestion, BookmarkSyncResult, ChromeBookmarkNode, SyncOptions, BookmarkSortBy } from '../types/index';
+import type { Bookmark, Tag, Category, Settings, FilterOptions, BookmarkSortBy } from '../types/index';
 import { createCategoryActions } from './actions/categoryActions';
 import { createTagActions } from './actions/tagActions';
 import { createFilterActions } from './actions/filterActions';
@@ -10,7 +10,6 @@ import { createScreenshotSlice } from './slices/screenshotSlice';
 import { aiSuggestionsInitialState, createAISuggestionsSlice } from './slices/aiSuggestionsSlice';
 import { settingsInitialState, createSettingsSlice } from './slices/settingsSlice';
 import { organizerInitialState, createOrganizerSlice } from './slices/organizerSlice';
-import type { OrganizerSession } from '../types/organizer';
 import { createSyncSlice } from './slices/syncSlice';
 import { uiInitialState, createUISlice } from './slices/uiSlice';
 
@@ -33,12 +32,11 @@ export function clampSidebarWidth(width: number): number {
   return Math.min(Math.max(Math.round(width), SIDEBAR_MIN_WIDTH), max);
 }
 
-interface BookmarkStore {
-  bookmarks: Bookmark[];
-  filteredBookmarks: Bookmark[];
+// ─── index 自有状态：核心列表/筛选/UI（未拆分到 slice 的部分） ───
+
+interface CoreState {
   tags: Tag[];
   categories: Category[];
-  settings: Settings;
 
   searchQuery: string;
   activeFilters: FilterOptions;
@@ -46,7 +44,6 @@ interface BookmarkStore {
   currentView: 'grid' | 'list' | 'domain';
   sortBy: BookmarkSortBy;
   sortOrder: 'asc' | 'desc';
-  expandedCategories: string[];
 
   editingBookmark: Bookmark | null;
   isEditModalOpen: boolean;
@@ -54,204 +51,50 @@ interface BookmarkStore {
   isLoading: boolean;
   error: string | null;
 
-  aiArchiveProgress?: {
-    isActive: boolean;
-    isPaused: boolean;
-    current: number;
-    total: number;
-    currentBookmark: string;
-    successCount: number;
-    failureCount: number;
-    skippedCount: number;
-    completedCount: number;
-    errors: Array<{ bookmarkId: string; message: string; retryCount: number; timestamp: number }>;
-    startTime: number;
-    estimatedTimeRemaining: number;
-    processedIds: string[];
-    succeededIds: string[];
-    skippedIds: string[];
-    processingBookmarkId: string[];
-    currentIndex: number;
-  };
-
-  batchScreenshotProgress?: {
-    isActive: boolean;
-    isPaused: boolean;
-    current: number;
-    total: number;
-    currentBookmark: string;
-    successCount: number;
-    failureCount: number;
-    skippedCount: number;
-  };
-
-  aiArchiveGroomingProgress?: {
-    isActive: boolean;
-    processed: number;
-    total: number;
-    currentBookmark: string;
-    errors: Array<{ bookmarkId: string; message: string }>;
-  };
-
-  lastBatchResult: BatchResult | null;
-
-  tagStats: Record<string, number>;
-  categoryStats: Record<string, number>;
-
-  tagSuggestions: TagSuggestion[];
-  isGeneratingSuggestions: boolean;
-  suggestionError: string | null;
-
-  categorySuggestions: CategorySuggestion[];
-  isGeneratingCategorySuggestions: boolean;
-  categorySuggestionError: string | null;
-
-  organizerSessions: OrganizerSession[];
-  organizerActiveSessionId: string | null;
-  isOrganizerProcessing: boolean;
-  organizerError: string | null;
-  organizerPanelOpen: boolean;
-  organizerPanelWidth: number;
-
-  showRecoveryModal: boolean;
-  recoveryInfo: {
-    canRecover: boolean;
-    totalBookmarks: number;
-    processedCount: number;
-    remainingCount: number;
-    lastSaveTime: number;
-  } | null;
-
-  // Page state persistence
   pageStates: Record<string, PageStateSnapshot>;
   previousPage: PreviousPageInfo | null;
   sidebarOpen: boolean;
   sidebarWidth: number;
   sidebarSearchQuery: string;
+}
 
+interface CoreActions {
   savePageState: (path: string, state: Partial<PageStateSnapshot>) => void;
   restorePageState: (path: string) => PageStateSnapshot | undefined;
   setSidebarOpen: (open: boolean) => void;
   setSidebarWidth: (width: number) => void;
   setSidebarSearchQuery: (query: string) => void;
   recordPageNavigation: (fromPath: string, toPath: string) => void;
-
-  loadBookmarks: (options?: { silent?: boolean }) => Promise<void>;
-  migrateCategoryData: () => Promise<void>;
-  addBookmark: (bookmark: Omit<Bookmark, 'id' | 'createdAt' | 'updatedAt'>) => Promise<Bookmark>;
-  updateBookmark: (id: string, updates: Partial<Bookmark>) => Promise<void>;
-  updateBookmarksBatch: (updates: Array<{ id: string; patch: Partial<Bookmark> }>) => Promise<void>;
-  deleteBookmark: (id: string) => Promise<void>;
-  batchDeleteBookmarks: (ids: string[]) => Promise<void>;
-
-  batchAIArchiveBookmarks: (bookmarkIds: string[]) => Promise<void>;
-  startAutoArchive: () => Promise<void>;
-  pauseArchive: () => void;
-  resumeArchive: () => Promise<void>;
-  cancelArchive: () => Promise<void>;
-
-  checkForRecovery: () => Promise<boolean>;
-  showRecoveryDialog: () => void;
-  recoverFromCheckpoint: () => Promise<void>;
-  clearCheckpoint: () => Promise<void>;
-
-  processArchiveQueue: (bookmarksToProcess: Bookmark[]) => Promise<void>;
-  calculateEstimatedTime: (currentIndex: number, total: number) => number;
-
-  aiArchiveBookmark: (id: string, cachedContext?: unknown) => Promise<Partial<Bookmark>>;
-
-  batchCaptureThumbnails: (bookmarkIds: string[], options?: { force?: boolean; cooldownHours?: number; extractSEO?: boolean }) => Promise<void>;
-  cancelBatchCapture: () => void;
-  refreshBookmarkThumbnail: (id: string) => Promise<void>;
-
-  analyzeWithAI: (url: string, content?: string) => Promise<AIAnalysisResult>;
-  autoTagBookmark: (id: string, content: string, url: string) => Promise<void>;
-  generateTagSuggestions: () => Promise<void>;
-  applyTagSuggestion: (suggestionId: string) => Promise<void>;
-  rejectTagSuggestion: (suggestionId: string) => Promise<void>;
-
-  generateCategorySuggestions: () => Promise<void>;
-  applyCategorySuggestion: (suggestionId: string) => Promise<void>;
-  rejectCategorySuggestion: (suggestionId: string) => void;
-
-  loadOrganizerSessions: () => Promise<void>;
-  newOrganizerSession: () => void;
-  switchOrganizerSession: (sessionId: string) => void;
-  deleteOrganizerSession: (sessionId: string) => void;
-
-  sendOrganizerMessage: (text: string) => Promise<void>;
-  stopOrganizerProcessing: () => void;
-  clearOrganizerConversation: () => void;
-  confirmOrganizerAction: (actionId: string) => void;
-  rejectOrganizerAction: (actionId: string) => Promise<void>;
-  undoOrganizerAction: (actionId: string) => Promise<void>;
-  clearOrganizerActionLog: () => void;
-  setOrganizerPanelOpen: (open: boolean) => void;
-  setOrganizerPanelWidth: (width: number) => void;
-
-  clearLastBatchResult: () => void;
-
-  updateSettings: (updates: Partial<Settings>) => Promise<void>;
-
-  exportToChrome: (bookmarkIds: string[], targetFolderId?: string) => Promise<void>;
-  importChromeBookmarks: (
-    options: SyncOptions,
-    selectedFolders?: string[],
-    onProgress?: (progress: { current: number; total: number }) => void
-  ) => Promise<BookmarkSyncResult>;
-  syncWithChrome: (options: SyncOptions) => Promise<void>;
-  getChromeBookmarks: () => Promise<{ bookmarks: ChromeBookmarkNode[]; folders: ChromeBookmarkNode[] }>;
-  clearAllData: () => Promise<void>;
-  resetAllArchiveStatus: () => Promise<number>;
-  exportData: () => Promise<string>;
-  importData: (jsonData: string) => Promise<void>;
-  createCheckpoint: () => Promise<string>;
-  restoreCheckpoint: (jsonData: string) => Promise<void>;
-
-  loadTags: () => Promise<void>;
-  loadCategories: () => Promise<void>;
-
-  loadSettings: () => Promise<void>;
-
-  setSearchQuery: (query: string) => void;
-  setActiveFilters: (filters: FilterOptions) => void;
-  clearFilters: () => void;
-  getFilteredBookmarks: () => Bookmark[];
-  pageSize: number;
-  displayedCount: number;
-  loadMore: () => void;
-  resetPagination: () => void;
-  toggleCategoryExpansion: (categoryId: string) => void;
-
-  setSelectedBookmarks: (bookmarkIds: string[]) => void;
-  toggleBookmarkSelection: (bookmarkId: string) => void;
-  clearSelection: () => void;
-
-  setCurrentView: (view: 'grid' | 'list' | 'domain') => void;
-  setSortBy: (sortBy: BookmarkSortBy) => void;
-  setSortOrder: (order: 'asc' | 'desc') => void;
-
-  openEditModal: (bookmark: Bookmark) => void;
-  closeEditModal: () => void;
-
-  createCategory: (name: string, icon?: string) => Promise<string>;
-  createSubCategory: (parentId: string, name: string, icon?: string) => Promise<void>;
-  updateCategory: (categoryId: string, updates: Partial<Category>) => Promise<void>;
-  moveCategory: (categoryId: string, newParentId: string | null) => Promise<void>;
-  deleteCategory: (id: string) => Promise<void>;
-
-  createTag: (name: string, color?: string) => Promise<void>;
-  updateTag: (tagId: string, updates: Partial<Tag>) => Promise<void>;
-  deleteTag: (id: string) => Promise<void>;
-  renameTag: (id: string, newName: string) => Promise<void>;
-  moveTag: (id: string, parentId?: string) => Promise<void>;
-  mergeTags: (sourceTagIds: string[], targetTagId: string) => Promise<void>;
-  deleteTags: (tagIds: string[]) => Promise<void>;
-  cleanupOrphanedTagRefs: () => Promise<number>;
-
-  setError: (error: string | null) => void;
-  clearError: () => void;
 }
+
+// ─── 聚合：每个 slice 的状态/动作类型由其文件自己提供（初始值推断 + creator 返回值），
+// index.ts 不再手写整份成员清单，新增 slice 成员无需回来改这里。 ───
+
+type BookmarkSliceActions = ReturnType<typeof createBookmarkSlice>;
+type AIArchiveSlice = typeof aiArchiveInitialState & ReturnType<typeof createAIArchiveSlice>;
+type ScreenshotSliceActions = ReturnType<typeof createScreenshotSlice>;
+type AISuggestionsSlice = typeof aiSuggestionsInitialState & ReturnType<typeof createAISuggestionsSlice>;
+type SettingsSlice = typeof settingsInitialState & ReturnType<typeof createSettingsSlice>;
+type OrganizerSlice = typeof organizerInitialState & ReturnType<typeof createOrganizerSlice>;
+type SyncSliceActions = ReturnType<typeof createSyncSlice>;
+type UISlice = typeof uiInitialState & ReturnType<typeof createUISlice>;
+type CategoryActions = ReturnType<typeof createCategoryActions>;
+type TagActions = ReturnType<typeof createTagActions>;
+type FilterActions = ReturnType<typeof createFilterActions>;
+
+type BookmarkStore = CoreState & CoreActions
+  & typeof bookmarkInitialState
+  & BookmarkSliceActions
+  & AIArchiveSlice
+  & ScreenshotSliceActions
+  & AISuggestionsSlice
+  & SettingsSlice
+  & OrganizerSlice
+  & SyncSliceActions
+  & UISlice
+  & CategoryActions
+  & TagActions
+  & FilterActions;
 
 export const useBookmarkStore = create<BookmarkStore>()(
   devtools(

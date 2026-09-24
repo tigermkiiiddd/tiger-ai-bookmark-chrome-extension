@@ -14,10 +14,11 @@ import { generateId } from '../../constants/index';
 import { settingsInitialState } from './settingsSlice';
 import { mergeWithFilteredBookmarks } from '../actions/filterActions';
 import { preserveIdentities, bookmarkEquals } from '../../utils/identityCache';
+import type { Bookmark } from '../../types';
 
 export const bookmarkInitialState = {
-  bookmarks: [] as any[],
-  filteredBookmarks: [] as any[],
+  bookmarks: [] as Bookmark[],
+  filteredBookmarks: [] as Bookmark[],
   tagStats: {} as Record<string, number>,
   categoryStats: {} as Record<string, number>,
 };
