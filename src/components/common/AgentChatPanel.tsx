@@ -31,6 +31,10 @@ const getActionDescription = (action: OrganizerAction): string => {
       return t('organizeActRestore', [String(p.count)]);
     case 'delete_bookmarks':
       return t('organizeActDelete', [String(p.count)]);
+    case 'set_ratings': {
+      const rating = Number(p.rating);
+      return t('organizeActSetRating', [String(p.count), rating > 0 ? `${rating}★` : t('organizeRatingCleared')]);
+    }
     case 'rename_tag':
       return t('organizeActRenameTag', [String(p.tagPath || ''), String(p.newName || '')]);
     case 'merge_tags':
@@ -55,6 +59,7 @@ const getActionIcon = (type: OrganizerAction['type']): React.ReactNode => {
     case 'archive_bookmarks': return <span className={`text-amber-600 ${base}`}>{t('organizeIcoArchive')}</span>;
     case 'restore_bookmarks': return <span className={`text-teal-500 ${base}`}>{t('organizeIcoRestore')}</span>;
     case 'delete_bookmarks': return <span className={`text-red-500 ${base}`}>{t('organizeIcoDelete')}</span>;
+    case 'set_ratings': return <span className={`text-yellow-500 ${base}`}>{t('organizeIcoSetRating')}</span>;
     case 'rename_tag': return <span className={`text-blue-500 ${base}`}>{t('organizeIcoRenameTag')}</span>;
     case 'merge_tags': return <span className={`text-purple-500 ${base}`}>{t('organizeIcoMergeTags')}</span>;
     case 'move_tag': return <span className={`text-cyan-500 ${base}`}>{t('organizeIcoMoveTag')}</span>;

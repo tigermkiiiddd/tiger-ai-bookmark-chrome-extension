@@ -74,37 +74,6 @@ export function clampOrganizerPanelWidth(width: number): number {
   return Math.min(Math.max(Math.round(width), ORGANIZER_PANEL_MIN_WIDTH), max);
 }
 
-// ─── System Prompt ───
-
-const ORGANIZER_SYSTEM_PROMPT = `你是 TIGERMARK 智能整理助手，负责统一整理书签、分类与标签。
-
-可用工具：
-- list_bookmarks: 按条件列出书签（滑动窗口 offset/limit；返回 [total=N][窗口 a-b]）
-- get_bookmark_details: 批量查看书签详情（ids 或 urls，最多 10 个）
-- list_categories: 查看分类树及每类书签数（滑动窗口 offset/limit，按节点翻页）
-- find_duplicates: 查找书签级重复组（URL 相同或仅分页参数不同；滑动窗口 offset/limit）。不含"同主题不同 URL"
-- find_structure_overlap: 查找分类/标签命名相同或包含的组（结构性冗余，如 "Unity教程" vs "unity教程"、"前端" vs "前端开发"），用于合并同义结构（滑动窗口 offset/limit）
-- move_bookmarks_to_category: 批量移动书签到已存在的分类（categoryPath 必须已存在，否则先用 create_category）
-- add_tags_to_bookmarks: 批量给书签加标签（tagPaths 支持 "a/b/c"，不存在的会自动创建）
-- remove_tags_from_bookmarks: 批量移除书签上的标签
-- create_category: 按路径创建分类（如 "技术/AI"，逐段建树；已存在则复用）
-- merge_categories: 把一个分类合并进另一个（源分类不能有子分类；不支持自动撤销）
-- archive_bookmarks / restore_bookmarks: 归档/恢复书签
-- delete_bookmarks: 删除书签（最多 20 个/次；仅当用户明确要求删除时才用）
-- list_tags / get_tag_details / rename_tag / merge_tags / move_tag / delete_tags: 标签管理（参数用完整路径，如 "技术/前端/React"）
-
-工作原则：
-1. 先了解现状再行动：动手前先用查询工具确认目标对象存在
-2. 优先批量操作与完整路径；大数据集用 offset 滑窗分批查看，不要试图一次拉全量
-3. 复用现有分类和标签，避免重复创建同义项
-4. 删除类操作（delete_bookmarks / delete_tags）只在用户明确要求时执行
-5. 每次修改后，向用户简要说明做了什么、影响多少条
-6. 任务完成或告一段落时，必须用一段文字向用户汇报总结（完成了什么、影响多少条、还有什么没做），禁止只调用工具就结束回合；即使检查后无需任何修改，也要说明检查结果和结论
-7. 用户说"重复/冗余"时先区分层级：书签 URL 级重复 → find_duplicates；分类/标签命名重叠（同主题分散多处）→ find_structure_overlap
-8. 回复简洁明了
-
-书签/分类/标签的路径都用 "/" 表示层级。`;
-
 // ─── 工具 Schema ───
 
 const ORGANIZER_TOOLS = [
@@ -112,14 +81,18 @@ const ORGANIZER_TOOLS = [
     type: 'function' as const,
     function: {
       name: 'list_bookmarks',
-      description: '按条件列出书签（滑动窗口）。返回 [total=N][窗口 a-b]，用 offset/limit 翻页。每行含 id、标题、url、分类路径、标签路径。',
+      description: '按条件列出书签（滑动窗口）。返回 [total=N][窗口 a-b]，用 offset/limit 翻页。每行含 id、标题、url、分类路径、标签路径、评分。支持组合过滤：多关键词（text 空格分隔）、多标签（tagPaths + tagMatch）、多分类并集（categoryPaths）。',
       parameters: {
         type: 'object',
         properties: {
-          text: { type: 'string', description: '按标题/url/描述模糊匹配' },
+          text: { type: 'string', description: '按标题/url/描述模糊匹配；可用空格分隔多个关键词，所有关键词都命中才返回（AND）' },
           categoryPath: { type: 'string', description: '分类完整路径（如 "技术/AI"），含其子分类下的书签' },
+          categoryPaths: { type: 'array', items: { type: 'string' }, description: '多个分类完整路径，取并集（任一分类命中即返回）' },
           tagPath: { type: 'string', description: '标签完整路径（如 "技术/前端"）' },
+          tagPaths: { type: 'array', items: { type: 'string' }, description: '多个标签完整路径；配合 tagMatch 决定组合方式' },
+          tagMatch: { type: 'string', enum: ['all', 'any'], description: 'tagPaths 的组合方式：all=同时具有所有标签，any=具有任一标签。默认 any；要求"同时有 A 和 B"时必须显式传 all' },
           status: { type: 'string', enum: ['active', 'dead'], description: '按状态过滤' },
+          minRating: { type: 'number', description: '只看评分 ≥ 该值的书签（1-5）' },
           includeArchived: { type: 'boolean', description: '是否包含已归档，默认 false' },
           offset: { type: 'number', description: '起始位置（从 0 开始），默认 0' },
           limit: { type: 'number', description: '每页条数，默认 20，最大 50' },
@@ -131,7 +104,7 @@ const ORGANIZER_TOOLS = [
     type: 'function' as const,
     function: {
       name: 'get_bookmark_details',
-      description: '批量查看书签完整详情（含描述、创建时间、归档状态）。最多 10 个。',
+      description: '批量查看书签完整详情（含描述、评分、创建时间、归档状态）。最多 10 个。',
       parameters: {
         type: 'object',
         properties: {
@@ -232,6 +205,22 @@ const ORGANIZER_TOOLS = [
   {
     type: 'function' as const,
     function: {
+      name: 'set_bookmark_ratings',
+      description: `批量设置书签评分（最多 ${MAX_BATCH} 个/次）。rating 为 1-5 星；0 表示清除评分。`,
+      parameters: {
+        type: 'object',
+        properties: {
+          bookmarkIds: { type: 'array', items: { type: 'string' }, description: '书签 id 列表' },
+          urls: { type: 'array', items: { type: 'string' }, description: '书签 url 列表' },
+          rating: { type: 'number', description: '评分：1-5 星，0=清除评分' },
+        },
+        required: ['rating'],
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    function: {
       name: 'create_category',
       description: '按路径创建分类（如 "技术/AI"，逐段建树；已存在的层级会复用）。',
       parameters: {
@@ -303,6 +292,45 @@ const ORGANIZER_TOOLS = [
 ];
 
 const ALL_ORGANIZER_TOOLS = [...ORGANIZER_TOOLS, ...TAG_TOOLS];
+
+/** system prompt 工具清单的短摘要覆盖；未覆盖的工具自动取 description 首句，schema 改动自动跟随 */
+const TOOL_SUMMARY_OVERRIDES: Record<string, string> = {
+  list_bookmarks: '按条件列出书签（滑动窗口 offset/limit；返回 [total=N][窗口 a-b]，每行含评分）。组合过滤：text 空格分隔多关键词（AND）、tagPaths 多标签（tagMatch=all 同时具有 / any 任一具有，默认 any）、categoryPaths 多分类并集、minRating 评分下限',
+  get_bookmark_details: '批量查看书签完整详情（ids 或 urls，最多 10 个）',
+  find_duplicates: '查找书签级重复组（URL 相同或仅分页参数不同；滑动窗口 offset/limit）。不含"同主题不同 URL"——那类请用 find_structure_overlap',
+  find_structure_overlap: '查找分类/标签命名相同或包含的组（结构性冗余，如 "Unity教程" vs "unity教程"），用于合并同义结构（滑动窗口 offset/limit）',
+  move_bookmarks_to_category: '批量移动书签到已存在的分类（categoryPath 必须已存在，否则先用 create_category）',
+  add_tags_to_bookmarks: '批量给书签加标签（tagPaths 支持 "a/b/c"，不存在的会自动创建）',
+  set_bookmark_ratings: '批量设置书签评分（rating 1-5 星，0=清除评分）',
+  merge_categories: '把一个分类合并进另一个（源分类不能有子分类；不支持自动撤销）',
+  delete_bookmarks: '删除书签（最多 20 个/次；仅当用户明确要求删除时才用）',
+  get_tag_details: '批量获取标签详情（参数用标签完整路径列表）',
+};
+
+// ─── System Prompt ───
+
+/** 工具清单自动生成：覆盖摘要优先，否则取工具 description 首句（schema 是唯一数据源） */
+const ORGANIZER_TOOL_LIST = ALL_ORGANIZER_TOOLS.map((t) => {
+  const summary = TOOL_SUMMARY_OVERRIDES[t.function.name] ?? t.function.description.split('。')[0] ?? '';
+  return `- ${t.function.name}: ${summary}`;
+}).join('\n');
+
+const ORGANIZER_SYSTEM_PROMPT = `你是 TIGERMARK 智能整理助手，负责统一整理书签、分类与标签。
+
+可用工具：
+${ORGANIZER_TOOL_LIST}
+
+工作原则：
+1. 先了解现状再行动：动手前先用查询工具确认目标对象存在
+2. 优先批量操作与完整路径；大数据集用 offset 滑窗分批查看，不要试图一次拉全量
+3. 复用现有分类和标签，避免重复创建同义项
+4. 删除类操作（delete_bookmarks / delete_tags）只在用户明确要求时执行
+5. 每次修改后，向用户简要说明做了什么、影响多少条
+6. 任务完成或告一段落时，必须用一段文字向用户汇报总结（完成了什么、影响多少条、还有什么没做），禁止只调用工具就结束回合；即使检查后无需任何修改，也要说明检查结果和结论
+7. 用户说"重复/冗余"时先区分层级：书签 URL 级重复 → find_duplicates；分类/标签命名重叠（同主题分散多处）→ find_structure_overlap
+8. 回复简洁明了
+
+书签/分类/标签的路径都用 "/" 表示层级。`;
 
 // ─── 工具函数 ───
 
@@ -419,6 +447,34 @@ function getDescendants(categoryId: string, categories: Category[]): Category[] 
   return out;
 }
 
+/** 标签自身 + 全部子孙标签的 id 集合（标签树可能多层，向下扩散直到不再增长） */
+function collectTagSubtreeIds(rootId: string, tags: { id: string; parentId?: string }[]): Set<string> {
+  const out = new Set<string>([rootId]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const t of tags) {
+      if (t.parentId && out.has(t.parentId) && !out.has(t.id)) {
+        out.add(t.id);
+        grew = true;
+      }
+    }
+  }
+  return out;
+}
+
+/** 按完整路径解析标签（"a/b/c" 逐段向下匹配） */
+function resolveTagByPath(path: string, tags: { id: string; name: string; parentId?: string }[]): { id: string; name: string; parentId?: string } | undefined {
+  let tag: { id: string; name: string; parentId?: string } | undefined;
+  for (const seg of path.split('/').map((s) => s.trim()).filter(Boolean)) {
+    tag = !tag
+      ? tags.find((t) => t.name === seg && !t.parentId)
+      : tags.find((t) => t.name === seg && t.parentId === tag!.id);
+    if (!tag) return undefined;
+  }
+  return tag;
+}
+
 function resolveBookmarks(args: Record<string, unknown>, state: any): Bookmark[] {
   const ids: string[] = Array.isArray(args.bookmarkIds) ? args.bookmarkIds.map(String) : [];
   const urls: string[] = Array.isArray(args.urls) ? args.urls.map((u) => String(u).trim().toLowerCase()) : [];
@@ -432,7 +488,7 @@ function resolveBookmarks(args: Record<string, unknown>, state: any): Bookmark[]
 function bookmarkLine(b: Bookmark, catPathMap: Map<string, string>, tagPathMap: Map<string, string>): string {
   const cat = b.categoryId ? catPathMap.get(b.categoryId) : undefined;
   const tags = (b.tagIds || []).map((id) => tagPathMap.get(id)).filter(Boolean).join(', ');
-  return `[${b.id}] ${b.title || '(无标题)'} | ${b.url} | 分类: ${cat || '未分类'} | 标签: ${tags || '无'}${b.isArchived ? ' | 已归档' : ''}`;
+  return `[${b.id}] ${b.title || '(无标题)'} | ${b.url} | 分类: ${cat || '未分类'} | 标签: ${tags || '无'} | 评分: ${b.rating ? `${b.rating}星` : '无'}${b.isArchived ? ' | 已归档' : ''}`;
 }
 
 // ─── 工具执行 ───
@@ -465,44 +521,60 @@ export async function executeOrganizerTool(
 
       const text = String(args.text || '').trim().toLowerCase();
       if (text) {
-        list = list.filter((b) =>
-          (b.title || '').toLowerCase().includes(text) ||
-          (b.url || '').toLowerCase().includes(text) ||
-          (b.description || '').toLowerCase().includes(text)
-        );
+        const words = text.split(/\s+/).filter(Boolean);
+        list = list.filter((b) => {
+          const hay = `${b.title || ''}\n${b.url || ''}\n${b.description || ''}`.toLowerCase();
+          return words.every((w) => hay.includes(w));
+        });
       }
       const categories: Category[] = state.categories || [];
-      if (args.categoryPath) {
-        const cat = resolveCategoryByPath(String(args.categoryPath), categories);
-        if (!cat) return `未找到分类 "${args.categoryPath}"，可先用 create_category 创建`;
-        const scope = getCategoryScopeIds(cat.id, categories);
+      const catPaths = [
+        ...(args.categoryPath ? [String(args.categoryPath)] : []),
+        ...(Array.isArray(args.categoryPaths) ? args.categoryPaths.map(String) : []),
+      ];
+      if (catPaths.length > 0) {
+        const scope = new Set<string>();
+        for (const p of catPaths) {
+          const cat = resolveCategoryByPath(p, categories);
+          if (!cat) return `未找到分类 "${p}"，可先用 create_category 创建`;
+          getCategoryScopeIds(cat.id, categories).forEach((id) => scope.add(id));
+        }
         list = list.filter((b) => b.categoryId && scope.has(b.categoryId));
       }
-      if (args.tagPath) {
+      const tagPathList = [
+        ...(args.tagPath ? [String(args.tagPath)] : []),
+        ...(Array.isArray(args.tagPaths) ? args.tagPaths.map(String) : []),
+      ];
+      if (tagPathList.length > 0) {
         const tags: any[] = state.tags || [];
-        const segs = String(args.tagPath).split('/').map((s) => s.trim()).filter(Boolean);
-        let tag: any | undefined;
-        for (const seg of segs) {
-          if (!tag) {
-            tag = tags.find((t) => t.name === seg && !t.parentId);
-          } else {
-            tag = tags.find((t) => t.name === seg && t.parentId === tag.id);
-          }
+        const sets: Set<string>[] = [];
+        const missing: string[] = [];
+        for (const p of tagPathList) {
+          const tag = resolveTagByPath(p, tags);
+          if (!tag) missing.push(p);
+          else sets.push(collectTagSubtreeIds(tag.id, tags));
         }
-        if (!tag) return `未找到标签 "${args.tagPath}"`;
-        const idSet = new Set([tag.id, ...tags.filter((t) => {
-          let pid: string | undefined = t.parentId;
-          while (pid) {
-            if (pid === tag.id) return true;
-            const p = tags.find((x) => x.id === pid);
-            pid = p?.parentId;
-          }
-          return false;
-        }).map((t) => t.id)]);
-        list = list.filter((b) => (b.tagIds || []).some((id) => idSet.has(id)));
+        if (missing.length > 0) return `未找到标签 ${missing.map((m) => `"${m}"`).join('、')}`;
+        if (args.tagMatch === 'all') {
+          list = list.filter((b) => {
+            const ids = new Set(b.tagIds || []);
+            return sets.every((set) => {
+              for (const id of set) if (ids.has(id)) return true;
+              return false;
+            });
+          });
+        } else {
+          const union = new Set<string>();
+          sets.forEach((set) => set.forEach((id) => union.add(id)));
+          list = list.filter((b) => (b.tagIds || []).some((id) => union.has(id)));
+        }
       }
       if (args.status === 'active' || args.status === 'dead') {
         list = list.filter((b) => b.status === args.status);
+      }
+      const minRating = Number(args.minRating);
+      if (Number.isFinite(minRating) && minRating > 0) {
+        list = list.filter((b) => (b.rating ?? 0) >= minRating);
       }
 
       const catPathMap = buildCategoryPathByIdMap(categories);
@@ -527,7 +599,7 @@ export async function executeOrganizerTool(
       const lines = found.map((b) => {
         const cat = b.categoryId ? catPathMap.get(b.categoryId) : undefined;
         const tags = (b.tagIds || []).map((id) => tagPathMap.get(id)).filter(Boolean).join(', ');
-        return `[${b.id}] ${b.title || '(无标题)'}\n  url: ${b.url}\n  描述: ${b.description || '无'}\n  分类: ${cat || '未分类'} | 标签: ${tags || '无'}\n  状态: ${b.status}${b.isArchived ? '（已归档）' : ''} | 创建于: ${new Date(b.createdAt).toLocaleDateString()}`;
+        return `[${b.id}] ${b.title || '(无标题)'}\n  url: ${b.url}\n  描述: ${b.description || '无'}\n  分类: ${cat || '未分类'} | 标签: ${tags || '无'}\n  评分: ${b.rating ? `${b.rating}星` : '未评分'} | 状态: ${b.status}${b.isArchived ? '（已归档）' : ''} | 创建于: ${new Date(b.createdAt).toLocaleDateString()}`;
       });
       return lines.join('\n\n');
     }
@@ -679,6 +751,24 @@ export async function executeOrganizerTool(
       await state.loadBookmarks({ silent: true });
       const result = `已从 ${bookmarks.length} 个书签移除标签：${tagPaths.join(', ')}`;
       emit('remove_tags', { count: bookmarks.length, tagPaths }, result, { items });
+      return result;
+    }
+
+    case 'set_bookmark_ratings': {
+      const bookmarks = resolveBookmarks(args, state);
+      if (bookmarks.length === 0) return '未找到对应书签，请先用 list_bookmarks 确认';
+      if (bookmarks.length > MAX_BATCH) return `一次最多处理 ${MAX_BATCH} 个，当前 ${bookmarks.length} 个，请分批调用`;
+      const rating = Number(args.rating);
+      if (!Number.isInteger(rating) || rating < 0 || rating > 5) return 'rating 必须是 0-5 的整数（0=清除评分）';
+
+      const items = bookmarks.map((b) => ({ id: b.id, oldRating: b.rating ?? null }));
+      await state.updateBookmarksBatch(
+        items.map((it) => ({ id: it.id, patch: { rating: rating > 0 ? rating : undefined } as Partial<Bookmark> }))
+      );
+      const result = rating > 0
+        ? `已把 ${bookmarks.length} 个书签评为 ${rating} 星`
+        : `已清除 ${bookmarks.length} 个书签的评分`;
+      emit('set_ratings', { count: bookmarks.length, rating }, result, { items });
       return result;
     }
 
@@ -1404,6 +1494,15 @@ export function createOrganizerSlice(
               (d.items || []).map((it: any) => ({
                 id: it.id,
                 patch: { isArchived: !!it.wasArchived, archivedAt: it.oldArchivedAt ?? undefined } as Partial<Bookmark>,
+              }))
+            );
+            break;
+          }
+          case 'set_ratings': {
+            await state.updateBookmarksBatch(
+              (d.items || []).map((it: any) => ({
+                id: it.id,
+                patch: { rating: it.oldRating ?? undefined } as Partial<Bookmark>,
               }))
             );
             break;
