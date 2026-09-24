@@ -9,6 +9,8 @@ _reference/
 # Local editor / agent settings
 .claude/settings.local.json
 .vscode/settings.json
+.cursor/
+.zcode/
 
 # Playwright MCP logs
 .playwright-mcp/
