@@ -6,8 +6,9 @@
 import { bookmarkStorage } from '../core/storage/bookmarks';
 import { categoryStorage } from '../core/storage/categories';
 import { graveyardStorage } from '../core/storage/graveyard';
+import { settingsStorage } from '../core/storage/settings';
 import { tagService } from './tagService';
-import { aiService } from './ai';
+import { aiBridge } from '../core/ai';
 import type { Bookmark, AddBookmarkData, UpdateBookmarkData, SearchQuery, GraveyardEntry } from '../types';
 import { generateId } from '../constants';
 
@@ -32,8 +33,9 @@ export class BookmarkService {
     // 如果启用AI分析
     if (data.useAI && data.content) {
       try {
+        const settings = await settingsStorage.getSettings();
         const existingTags = await tagService.getAllTags();
-        const analysis = await aiService.analyzeContent(data.content, data.url, undefined, undefined, existingTags);
+        const analysis = await aiBridge.analyzeContent(settings, data.content, data.url, undefined, undefined, existingTags);
         bookmark.aiGenerated = analysis;
         const aiTagIds = await tagService.ensureTagIds(analysis.tags);
         bookmark.tagIds = [...new Set([...bookmark.tagIds, ...aiTagIds])];
@@ -189,8 +191,9 @@ export class BookmarkService {
     }
 
     try {
+      const settings = await settingsStorage.getSettings();
       const existingTags = await tagService.getAllTags();
-      const analysis = await aiService.analyzeContent(content, bookmark.url, undefined, undefined, existingTags);
+      const analysis = await aiBridge.analyzeContent(settings, content, bookmark.url, undefined, undefined, existingTags);
       const aiTagIds = await tagService.ensureTagIds(analysis.tags);
       return await this.updateBookmark(id, {
         aiGenerated: analysis,

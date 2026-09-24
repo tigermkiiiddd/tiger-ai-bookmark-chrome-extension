@@ -1,8 +1,6 @@
-import { AIService } from '../../services/ai';
+import { aiBridge } from '../../core/ai';
 import { settingsStorage } from '../../core/storage/settings';
 import type { Settings } from '../../types/index';
-
-const aiService = AIService.getInstance();
 
 export const settingsInitialState = {
   settings: {
@@ -27,17 +25,14 @@ export function createSettingsSlice(
       }
     },
 
-    updateSettings: async (updates: any) => {
+    updateSettings: async (updates: Partial<Settings>) => {
       try {
-        await settingsStorage.updateSettings(updates);
-
-        const state = get();
-        const newSettings = { ...state.settings, ...updates };
+        // 以存储层归一化结果为准（供应商列表合成/旧字段迁移）
+        const newSettings = await settingsStorage.updateSettings(updates);
         set({ settings: newSettings });
 
-        if (updates.aiApiKey || updates.contentSafetyLevel) {
-          await aiService.initialize(newSettings);
-        }
+        // 桥接层按配置差异决定是否重建引擎：供应商切换/编辑由此即时生效
+        await aiBridge.ensureReady(newSettings);
       } catch (error) {
         set({ error: error instanceof Error ? error.message : '更新设置失败' });
       }

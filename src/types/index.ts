@@ -121,15 +121,32 @@ export interface CreateCategoryData {
 }
 
 // 设置相关类型
+
+/**
+ * AI 供应商配置：多供应商列表中的一项。
+ * 任一时刻恰好一个供应商生效（settings.aiActiveProviderId 指向）。
+ */
+export interface AIProviderConfig {
+  /** 稳定 ID：切换/删除/持久化的主键 */
+  id: string;
+  /** 显示名称，如「DeepSeek」「本地 Qwen」 */
+  name: string;
+  /** OpenAI 兼容端点基础 URL，如 https://api.deepseek.com 或 http://127.0.0.1:1234 */
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  /** 模型最大上下文(tokens)：智能整理按 80% 触发压缩，按实际模型填写 */
+  maxContextTokens?: number;
+}
+
 export interface Settings {
   theme: 'light' | 'dark' | 'system';
   aiAutoTagging: boolean;
   syncDirection: 'import' | 'export' | 'bidirectional';
-  aiApiKey?: string;
-  aiApiBaseUrl?: string; // OpenAI兼容API基础URL
-  aiModel?: string; // 模型名称
-  /** 模型最大上下文(tokens)：智能整理按 80% 触发压缩，按本地模型实际值填写 */
-  aiMaxContextTokens?: number;
+  /** 多供应商列表；normalizeAIProviders 保证非空且 aiActiveProviderId 有效 */
+  aiProviders?: AIProviderConfig[];
+  /** 当前生效的供应商 ID */
+  aiActiveProviderId?: string;
   aiProcessingDelay?: number;
   aiMaxConcurrent?: number;
   aiRateLimitMode?: 'conservative' | 'balanced' | 'aggressive';

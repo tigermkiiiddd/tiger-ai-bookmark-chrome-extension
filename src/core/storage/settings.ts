@@ -5,17 +5,16 @@
 
 import { chromeStorage } from './chrome';
 import type { Settings } from '../../types/index';
+import { normalizeAIProviders } from '../../services/ai/providers';
 
 export class SettingsStorageService {
   private static instance: SettingsStorageService;
   private readonly STORAGE_KEY = 'settings';
+  // AI 供应商字段不设出厂值：normalizeAIProviders 负责合成默认供应商与旧版字段迁移
   private readonly defaultSettings: Settings = {
     theme: 'system',
     aiAutoTagging: true,
     syncDirection: 'bidirectional',
-    aiApiKey: '',
-    aiApiBaseUrl: 'https://api.openai.com',
-    aiModel: 'gpt-4o-mini',
     aiProcessingDelay: 3000,
     aiMaxConcurrent: 1,
     aiRateLimitMode: 'balanced',
@@ -34,16 +33,16 @@ export class SettingsStorageService {
   private constructor() {}
 
   /**
-   * 获取设置
+   * 获取设置（读取即归一化：首遇旧版扁平 AI 字段时迁移为供应商列表）
    */
   async getSettings(): Promise<Settings> {
     try {
       const result = await chromeStorage.get<{ settings?: Settings }>(this.STORAGE_KEY, { useSync: true });
-      return { ...this.defaultSettings, ...result.settings };
+      return normalizeAIProviders({ ...this.defaultSettings, ...result.settings });
     } catch (error) {
       console.error('Failed to get settings:', error);
       // 返回默认设置
-      return this.defaultSettings;
+      return normalizeAIProviders(this.defaultSettings);
     }
   }
 
@@ -53,10 +52,10 @@ export class SettingsStorageService {
   async updateSettings(updates: Partial<Settings>): Promise<Settings> {
     try {
       const currentSettings = await this.getSettings();
-      const newSettings = { ...currentSettings, ...updates };
-      
+      const newSettings = normalizeAIProviders({ ...currentSettings, ...updates });
+
       await chromeStorage.set({ [this.STORAGE_KEY]: newSettings }, { useSync: true });
-      
+
       return newSettings;
     } catch (error) {
       console.error('Failed to update settings:', error);
@@ -69,8 +68,9 @@ export class SettingsStorageService {
    */
   async resetSettings(): Promise<Settings> {
     try {
-      await chromeStorage.set({ [this.STORAGE_KEY]: this.defaultSettings }, { useSync: true });
-      return this.defaultSettings;
+      const defaults = normalizeAIProviders(this.defaultSettings);
+      await chromeStorage.set({ [this.STORAGE_KEY]: defaults }, { useSync: true });
+      return defaults;
     } catch (error) {
       console.error('Failed to reset settings:', error);
       throw error;
@@ -127,8 +127,8 @@ export class SettingsStorageService {
    */
   async importSettings(settings: Settings): Promise<void> {
     try {
-      // 验证设置格式
-      const validatedSettings = this.validateSettings(settings);
+      // 验证设置格式；归一化负责供应商合成与旧版扁平字段迁移
+      const validatedSettings = normalizeAIProviders(this.validateSettings(settings));
       await chromeStorage.set({ [this.STORAGE_KEY]: validatedSettings }, { useSync: true });
     } catch (error) {
       console.error('Failed to import settings:', error);
@@ -137,7 +137,7 @@ export class SettingsStorageService {
   }
 
   /**
-   * 验证设置格式
+   * 验证设置格式（白名单制；供应商列表交给 normalizeAIProviders 逐条修正）
    */
   private validateSettings(settings: any): Settings {
     const validated: Settings = { ...this.defaultSettings };
@@ -159,19 +159,28 @@ export class SettingsStorageService {
         validated.syncDirection = settings.syncDirection;
       }
 
-      // 验证AI API密钥
-      if (typeof settings.aiApiKey === 'string') {
-        validated.aiApiKey = settings.aiApiKey;
+      // 多供应商列表与生效 ID：normalize 负责条目修正与失效 ID 回落
+      if (Array.isArray(settings.aiProviders)) {
+        validated.aiProviders = settings.aiProviders;
+      }
+      if (typeof settings.aiActiveProviderId === 'string') {
+        validated.aiActiveProviderId = settings.aiActiveProviderId;
       }
 
-      // 验证AI API Base URL
-      if (typeof settings.aiApiBaseUrl === 'string') {
-        validated.aiApiBaseUrl = settings.aiApiBaseUrl;
-      }
-
-      // 验证AI模型名称
-      if (typeof settings.aiModel === 'string') {
-        validated.aiModel = settings.aiModel;
+      // 旧版扁平 AI 字段（迁移期）：透传给 normalizeAIProviders 消费，一次性转为供应商
+      const legacyCarrier = settings as Record<string, unknown>;
+      if (
+        typeof legacyCarrier.aiApiKey === 'string' ||
+        typeof legacyCarrier.aiApiBaseUrl === 'string' ||
+        typeof legacyCarrier.aiModel === 'string' ||
+        typeof legacyCarrier.aiMaxContextTokens === 'number'
+      ) {
+        Object.assign(validated, {
+          aiApiKey: legacyCarrier.aiApiKey,
+          aiApiBaseUrl: legacyCarrier.aiApiBaseUrl,
+          aiModel: legacyCarrier.aiModel,
+          aiMaxContextTokens: legacyCarrier.aiMaxContextTokens,
+        });
       }
 
       // 验证AI处理间隔

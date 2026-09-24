@@ -1,4 +1,4 @@
-import { AIService } from '../../services/ai';
+import { aiBridge } from '../../core/ai';
 import { screenshotService } from '../../services/screenshotService';
 import { categoryService } from '../../services/category';
 import { tagService } from '../../services/tagService';
@@ -6,8 +6,6 @@ import { tagStorage } from '../../core/storage/tagStorage';
 import { categoryStorage } from '../../core/storage/categories';
 import { buildCategoryArchiveContext } from '../../utils/buildCategoryArchiveContext';
 import { resolveCategoryByName, normalizeCategoryPath } from '../../utils/categoryTreeBuilder';
-
-const aiService = AIService.getInstance();
 
 export const aiSuggestionsInitialState = {
   tagSuggestions: [] as any[],
@@ -29,8 +27,6 @@ export function createAISuggestionsSlice(
         const state = get();
         const { settings, bookmarks } = state;
 
-        await aiService.initialize(settings);
-
         const tagCounts = new Map<string, number>();
         bookmarks.forEach((bookmark: any) => {
           bookmark.tagIds?.forEach((tagId: string) => {
@@ -40,7 +36,7 @@ export function createAISuggestionsSlice(
 
         console.log('[标签建议] 收集到的标签统计:', Object.fromEntries(tagCounts));
 
-        const rawSuggestions = await aiService.generateTagSuggestions(state.tags, tagCounts);
+        const rawSuggestions = await aiBridge.generateTagSuggestions(settings, state.tags, tagCounts);
         console.log('[标签建议] AI生成的原始建议:', rawSuggestions);
 
         const allNames = new Set<string>();
@@ -137,8 +133,6 @@ export function createAISuggestionsSlice(
         const state = get();
         const { settings, bookmarks, categories } = state;
 
-        await aiService.initialize(settings);
-
         const suggestions: any[] = [];
 
         for (const bookmark of bookmarks.slice(0, 10)) {
@@ -146,7 +140,7 @@ export function createAISuggestionsSlice(
             const screenshot = await screenshotService.captureUrl(bookmark.url);
             const content = bookmark.title + ' ' + (bookmark.description || '') + ' ' + bookmark.url;
             const categoryContext = buildCategoryArchiveContext({ categories, bookmarks });
-            const analysis = await aiService.analyzeContent(content, bookmark.url, undefined, categoryContext, state.tags);
+            const analysis = await aiBridge.analyzeContent(settings, content, bookmark.url, undefined, categoryContext, state.tags);
 
             if (analysis.category) {
               const normalizedPath = normalizeCategoryPath(analysis.category);

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { usePageState } from '../hooks/usePageState';
-import { Save, Key, Palette, Brain, Download, Upload, Trash2, CheckCircle, ArchiveRestore, Link2, ArrowLeft, Database, Send } from 'lucide-react';
+import { Save, Palette, Brain, Download, Upload, Trash2, CheckCircle, ArchiveRestore, Link2, ArrowLeft, Database } from 'lucide-react';
 import { useBookmarkStore } from '../store/index';
 import {
   formatLastLinkCheckTime,
@@ -9,8 +9,8 @@ import {
   formatLinkCheckSkipPeriod
 } from '../utils/linkCheck';
 import ChromeSyncSettings from './ChromeSyncSettings';
+import AIProviderManager from './settings/AIProviderManager';
 import { t } from '../i18n';
-import { testAIConnection } from '../services/ai';
 import { APP_INFO } from '../constants';
 
 const SettingsPage: React.FC = () => {
@@ -25,8 +25,6 @@ const SettingsPage: React.FC = () => {
   const [checkpointFile, setCheckpointFile] = useState<File | null>(null);
   const [isCreatingCheckpoint, setIsCreatingCheckpoint] = useState(false);
   const [isRestoringCheckpoint, setIsRestoringCheckpoint] = useState(false);
-  const [isTestingConnection, setIsTestingConnection] = useState(false);
-  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setFormData(settings);
@@ -47,27 +45,6 @@ const SettingsPage: React.FC = () => {
       alert(t('settingsSaveFailed'));
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleTestConnection = async () => {
-    setIsTestingConnection(true);
-    setTestResult(null);
-    try {
-      const r = await testAIConnection({
-        baseUrl: formData.aiApiBaseUrl,
-        apiKey: formData.aiApiKey,
-        model: formData.aiModel,
-      });
-      const text = r.ok
-        ? t('settingsTestOk', [r.model || '', r.detail || '', String(r.latencyMs ?? 0)])
-        : `${t(r.messageKey, r.detail ? [r.detail] : undefined)}${r.latencyMs ? ` (${r.latencyMs}ms)` : ''}`;
-      setTestResult({ ok: r.ok, text });
-    } catch (error) {
-      console.error('测试连接失败:', error);
-      setTestResult({ ok: false, text: t('settingsTestNetworkError', (error as Error).message) });
-    } finally {
-      setIsTestingConnection(false);
     }
   };
 
@@ -219,90 +196,8 @@ const SettingsPage: React.FC = () => {
           </div>
 
           <div className="space-y-6">
-            {/* AI API Key */}
-            <div>
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                <Key className="w-4 h-4 inline mr-2" />
-                {t('settingsAiApiKey')}
-              </label>
-              <input
-                type="password"
-                value={formData.aiApiKey || ''}
-                onChange={(e) => handleInputChange('aiApiKey', e.target.value)}
-                placeholder={t('settingsAiApiKeyPlaceholder')}
-                className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary focus:border-primary"
-              />
-            </div>
-
-            {/* API Base URL */}
-            <div>
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                {t('settingsApiBaseUrl')}
-              </label>
-              <input
-                type="text"
-                value={formData.aiApiBaseUrl || ''}
-                onChange={(e) => handleInputChange('aiApiBaseUrl', e.target.value)}
-                placeholder="https://api.openai.com"
-                className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary focus:border-primary"
-              />
-              <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
-                {t('settingsApiBaseUrlHint')}
-              </p>
-            </div>
-
-            {/* Model */}
-            <div>
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                {t('settingsModelName')}
-              </label>
-              <input
-                type="text"
-                value={formData.aiModel || ''}
-                onChange={(e) => handleInputChange('aiModel', e.target.value)}
-                placeholder={t('settingsModelNamePlaceholder')}
-                className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary focus:border-primary"
-              />
-            </div>
-
-            {/* Max Context Tokens */}
-            <div>
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                {t('settingsAiMaxContextTokens')}
-              </label>
-              <input
-                type="number"
-                min={512}
-                step={512}
-                value={formData.aiMaxContextTokens ?? ''}
-                onChange={(e) => {
-                  const v = e.target.value.trim();
-                  handleInputChange('aiMaxContextTokens', v === '' ? undefined : Number(v));
-                }}
-                placeholder={t('settingsAiMaxContextTokensPlaceholder')}
-                className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary focus:border-primary"
-              />
-              <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
-                {t('settingsAiMaxContextTokensHint')}
-              </p>
-            </div>
-
-            {/* Test Chat Connection */}
-            <div>
-              <button
-                onClick={handleTestConnection}
-                disabled={isTestingConnection}
-                className="inline-flex items-center gap-2 px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm font-medium text-gray-700 dark:text-gray-300 bg-white dark:bg-gray-700 hover:bg-gray-50 dark:hover:bg-gray-600 disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <Send className="w-4 h-4" />
-                {isTestingConnection ? t('settingsTestConnectionTesting') : t('settingsTestConnection')}
-              </button>
-              {testResult && (
-                <p className={`mt-2 text-sm break-all ${testResult.ok ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
-                  {testResult.text}
-                </p>
-              )}
-            </div>
+            {/* AI 供应商：多供应商增删切换，修改即时生效 */}
+            <AIProviderManager />
 
             {/* Auto Tagging */}
             <div className="flex items-center justify-between">

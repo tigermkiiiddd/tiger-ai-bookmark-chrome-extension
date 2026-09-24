@@ -1,69 +1,30 @@
 /**
- * @file 统一 AI 服务 — OpenAI Chat Completions 兼容格式
- * 支持任意 OpenAI 兼容端点
+ * AI 引擎层 — OpenAI Chat Completions 兼容实现（原 services/ai.ts）。
+ * AIService：内容分析/标签建议（结构化输出 + 模式降级）；AIChatService：多轮对话 + 工具调用。
+ * 多供应商解析与路由见 src/core/ai（桥接层），调用方请经由 aiBridge 访问，不要直接初始化引擎。
  */
-import type { AIAnalysisResult, Settings, PageAnalysis, CategoryArchiveContext, Tag } from '../types/index.js';
-import { formatCategoryTreeForAI, formatTaxonomyRulesForAI, normalizeCategoryPath } from '../utils/categoryTreeBuilder.js';
-import { tryGetUiLanguage } from '../i18n/index.js';
+import type { AIAnalysisResult, PageAnalysis, CategoryArchiveContext, Tag } from '../../types/index.js';
+import { formatCategoryTreeForAI, formatTaxonomyRulesForAI, normalizeCategoryPath } from '../../utils/categoryTreeBuilder.js';
+import { tryGetUiLanguage } from '../../i18n/index.js';
+import {
+  DEFAULT_BASE_URL,
+  DEFAULT_MODEL,
+  DEFAULT_REASONING_EFFORT,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  unreachableMessage,
+  isLocalBaseUrl,
+} from './config.js';
+import type {
+  AIConfig,
+  JSONSchema,
+  StructuredMode,
+  StructuredOutputConfig,
+  TagSuggestion,
+} from './config.js';
 
-export interface AIConfig {
-  apiKey: string;
-  baseUrl: string;
-  model: string;
-}
+export type { AIConfig, TagSuggestion } from './config.js';
 
-interface TagSuggestion {
-  action: 'merge' | 'rename' | 'delete';
-  sourceTag?: string;
-  targetTag?: string;
-  newName?: string;
-  reason: string;
-}
-
-type JSONSchema = Record<string, unknown>;
-type StructuredMode = 'tool' | 'json_schema' | 'json_object' | 'prompt';
 type OutputLanguage = string;
-
-interface StructuredOutputConfig {
-  name: string;
-  description: string;
-  schema: JSONSchema;
-}
-
-const DEFAULT_BASE_URL = 'https://api.openai.com';
-const DEFAULT_MODEL = 'gpt-4o-mini';
-/**
- * 思考型模型默认思考档位：中（本地与云端 API 一致）。
- * 本地：Qwen3.8 等 chat template 以档位控制思考（xhigh 默认 / medium / low），
- *   通过 chat_template_kwargs.reasoning_effort 传入，模板据此注入对应推理指令，
- *   不支持该变量的模板会忽略，无副作用。
- * 云端：以 OpenAI 兼容的顶层 reasoning_effort 传入，不识别的网关同样会忽略。
- */
-const DEFAULT_REASONING_EFFORT = 'medium';
-
-/** chatWithTools 默认输出上限（token）：给思考型模型留足「思考 + 正文」的空间 */
-const DEFAULT_MAX_OUTPUT_TOKENS = 19200;
-
-/** 判断 baseUrl 是否指向本机，本机思考型模型需限制思考档位 */
-function isLocalBaseUrl(baseUrl: string): boolean {
-  try {
-    const host = new URL(baseUrl).hostname.toLowerCase();
-    return (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host === '[::1]' ||
-      host.endsWith('.localhost')
-    );
-  } catch {
-    return false;
-  }
-}
-
-/** 服务不可达（未启动/模型加载中/协议错误）时的明确报错 */
-function unreachableMessage(baseUrl: string): string {
-  return `无法连接 AI 服务器${baseUrl ? `（${baseUrl}）` : ''}：请确认服务已启动、模型已加载完成，本地服务需使用 http://（不支持 https）`;
-}
 const PERSONA_TARGET_LENGTH = 30;
 const CATEGORY_REASON_TARGET_LENGTH = 40;
 
@@ -158,11 +119,11 @@ export class AIService {
 
   private constructor() {}
 
-  async initialize(settings: Settings): Promise<void> {
+  async initialize(config: AIConfig): Promise<void> {
     const newConfig = {
-      apiKey: settings.aiApiKey || '',
-      baseUrl: (settings.aiApiBaseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ''),
-      model: settings.aiModel || DEFAULT_MODEL,
+      apiKey: config.apiKey || '',
+      baseUrl: (config.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ''),
+      model: config.model || DEFAULT_MODEL,
     };
     if (
       !this.config ||
@@ -1059,11 +1020,11 @@ export class AIChatService {
     return AIChatService.instance;
   }
 
-  async initialize(settings: Settings): Promise<void> {
+  async initialize(config: AIConfig): Promise<void> {
     this.config = {
-      apiKey: settings.aiApiKey || '',
-      baseUrl: (settings.aiApiBaseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ''),
-      model: settings.aiModel || DEFAULT_MODEL,
+      apiKey: config.apiKey || '',
+      baseUrl: (config.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ''),
+      model: config.model || DEFAULT_MODEL,
     };
   }
 

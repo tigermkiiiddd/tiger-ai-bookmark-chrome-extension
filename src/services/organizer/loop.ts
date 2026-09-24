@@ -1,5 +1,5 @@
 /** ReAct 主循环：LLM 调用 ↔ 工具执行 ↔ 历史追加，含压缩触发与停止管理 */
-import { aiChatService, type ChatMessage } from '../ai';
+import { aiBridge, type ChatMessage } from '../../core/ai';
 import { executeOrganizerTool } from './toolExecutor';
 import { ALL_ORGANIZER_TOOLS, ORGANIZER_SYSTEM_PROMPT, capResult, CAP_HINTS, LIBRARY_WRITE_TOOLS } from './toolSchemas';
 import { buildLibraryStats } from './libraryStats';
@@ -48,7 +48,7 @@ async function driveLoop(
   signal: AbortSignal
 ): Promise<void> {
   const settings = storeGet().settings;
-  await aiChatService.initialize(settings);
+  await aiBridge.ensureReady(settings);
   const { maxContext, fromSettings } = resolveMaxContext(settings);
 
   // system = 静态提示词 + 会话开始时固化的统计快照（会话周期内逐字节不变，前缀缓存可命中）；
@@ -89,20 +89,20 @@ async function driveLoop(
     lastPromptTokens = undefined;
   };
 
-  type ChatResponse = Awaited<ReturnType<typeof aiChatService.chatWithTools>>;
+  type ChatResponse = Awaited<ReturnType<typeof aiBridge.chatWithTools>>;
   const doChatCall = async (): Promise<ChatResponse> => {
     try {
-      return await aiChatService.chatWithTools(chatMessages, ALL_ORGANIZER_TOOLS, { signal });
+      return await aiBridge.chatWithTools(settings, chatMessages, ALL_ORGANIZER_TOOLS, { signal });
     } catch (err) {
       if (isAbortError(err)) throw err; // 用户停止：直接上抛，不走压缩重试
       const msg = err instanceof Error ? err.message : String(err);
       if (!isContextOverflowError(msg)) throw err;
       // 上游报上下文超限（常见于未配置/低估模型上限）：强制压缩后重试一次
       console.warn('[Organizer] 上游报上下文超限，强制压缩历史后重试');
-      const compacted = await compactHistory(currentMessages, getActionLog(), signal);
+      const compacted = await compactHistory(currentMessages, getActionLog(), settings, signal);
       if (compacted === currentMessages) throw err; // 没有可压缩的中段，原样抛出
       applyCompaction(compacted);
-      return aiChatService.chatWithTools(chatMessages, ALL_ORGANIZER_TOOLS, { signal });
+      return aiBridge.chatWithTools(settings, chatMessages, ALL_ORGANIZER_TOOLS, { signal });
     }
   };
 
@@ -118,7 +118,7 @@ async function driveLoop(
       // Compact：基于上游返回的真实 usage.prompt_tokens，达到模型最大上下文 80% 时压缩
       if (i > 0 && typeof lastPromptTokens === 'number' && lastPromptTokens >= maxContext * COMPACT_RATIO) {
         console.info(`[Organizer] 第 ${i + 1} 轮前触发上下文压缩（prompt ${lastPromptTokens} / max ${maxContext}）`);
-        const compacted = await compactHistory(currentMessages, getActionLog(), signal);
+        const compacted = await compactHistory(currentMessages, getActionLog(), settings, signal);
         if (compacted !== currentMessages) applyCompaction(compacted);
       }
 

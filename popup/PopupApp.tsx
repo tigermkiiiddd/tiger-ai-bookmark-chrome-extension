@@ -19,6 +19,7 @@ import {
 import { validateDraftBookmark } from './utils/validateDraftBookmark';
 import { captureTabScreenshot } from './utils/captureTabScreenshot';
 import { PAGE_CAPTURE_PREVIEW_PATCH } from '@/utils/bookmarkThumbnail';
+import { isAIConfigured } from '@/core/ai';
 import { t } from '@/i18n';
 
 const PopupApp: React.FC = () => {
@@ -127,7 +128,7 @@ const PopupApp: React.FC = () => {
     const draft = state.draftBookmark;
     if (!draft?.url) return;
 
-    if (!settings.aiApiKey?.trim()) {
+    if (!isAIConfigured(settings)) {
       dispatch({ type: 'SET_ANALYSIS_ERROR', payload: t('popupConfigureAiKeyFirst') });
       return;
     }
@@ -240,7 +241,7 @@ const PopupApp: React.FC = () => {
     }
     dispatch({ type: 'SET_FORM_ERRORS', payload: {} });
 
-    if (!settings.aiApiKey?.trim()) {
+    if (!isAIConfigured(settings)) {
       return handleDirectAdd();
     }
 
@@ -426,7 +427,7 @@ const PopupApp: React.FC = () => {
         isUpdateMode={state.isUpdateMode}
         isAnalyzing={state.isAnalyzing}
         isAdding={state.isAdding}
-        canUseAI={!!settings.aiApiKey?.trim()}
+        canUseAI={isAIConfigured(settings)}
         hasAnalyzed={state.hasAnalyzed}
         onStartAnalysis={handleStartAnalysis}
         onDirectAdd={handleDirectAdd}

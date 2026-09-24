@@ -1,6 +1,6 @@
 import { bookmarkStorage } from '../core/storage/bookmarks.js';
 import { settingsStorage } from '../core/storage/settings.js';
-import { AIService } from '../services/ai.js';
+import { aiBridge, isAIConfigured } from '../core/ai/index.js';
 import { extractPageContentForAI } from '../services/pageContentExtractionService.js';
 import { screenshotService } from '../services/screenshotService.js';
 import { tagService } from '../services/tagService.js';
@@ -145,7 +145,7 @@ export async function enrichBookmarkWithAI(
     settings
   );
 
-  if (!settings?.aiApiKey?.trim()) {
+  if (!isAIConfigured(settings)) {
     throw new Error('请在设置中配置 AI API 密钥');
   }
 
@@ -178,13 +178,11 @@ export async function enrichBookmarkWithAI(
         existingTags = await tagService.getAllTags();
       }
 
-      const aiService = AIService.getInstance();
-      await aiService.initialize(settings);
-
       const pageLoadResult = await pageLoadTask;
       const content = buildAIContentFromPageAnalysis(bookmarkForAnalysis, pageLoadResult.pageAnalysis);
       const tagCounts = await tagService.getTagCounts();
-      return await aiService.analyzeContent(
+      return await aiBridge.analyzeContent(
+        settings,
         content,
         bookmarkForAnalysis.url,
         undefined,

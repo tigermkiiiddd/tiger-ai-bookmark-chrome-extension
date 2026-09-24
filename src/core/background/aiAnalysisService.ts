@@ -4,7 +4,8 @@
  */
 
 import type { AIAnalysisResult, PageAnalysis } from '../../types/index';
-import { aiService } from '../../services/ai';
+import { aiBridge, aiService, isAIConfigured } from '../ai';
+import { settingsStorage } from '../storage/settings';
 import { tagService } from '../../services/tagService';
 
 export interface AIAnalysisOptions {
@@ -35,8 +36,10 @@ export class AIAnalysisService {
     }
 
     try {
+      const settings = await settingsStorage.getSettings();
       const existingTags = await tagService.getAllTags();
-      const result = await aiService.analyzeContent(
+      const result = await aiBridge.analyzeContent(
+        settings,
         options.content,
         options.url,
         options.pageAnalysis,
@@ -103,7 +106,8 @@ export class AIAnalysisService {
    */
   async generateTagSuggestions(tags: import('../../types/index').Tag[], tagCounts: Map<string, number>): Promise<any[]> {
     try {
-      return await aiService.generateTagSuggestions(tags, tagCounts);
+      const settings = await settingsStorage.getSettings();
+      return await aiBridge.generateTagSuggestions(settings, tags, tagCounts);
     } catch (error) {
       console.error('生成标签建议失败:', error);
       throw error;
@@ -111,15 +115,12 @@ export class AIAnalysisService {
   }
 
   /**
-   * 检查AI服务是否可用
+   * 检查AI服务是否已配置（当前生效供应商含 API Key）
    */
   async isAIServiceAvailable(): Promise<boolean> {
     try {
-      // 尝试初始化AI服务
-      await aiService.initialize({
-        aiApiKey: 'test',
-      } as any);
-      return true;
+      const settings = await settingsStorage.getSettings();
+      return isAIConfigured(settings);
     } catch (error) {
       return false;
     }

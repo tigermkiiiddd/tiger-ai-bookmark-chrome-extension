@@ -16,7 +16,8 @@ interface UseChromeBookmarkImportProps {
     selectedFolders?: string[],
     onProgress?: (progress: { current: number; total: number }) => void
   ) => Promise<BookmarkSyncResult>;
-  aiApiKey?: string;
+  /** AI 是否已配置（当前生效供应商含 API Key），用于门控导入时的智能分析 */
+  aiReady?: boolean;
 }
 
 export type ImportStep = 'select' | 'configure' | 'conflicts' | 'importing' | 'complete';
@@ -24,7 +25,7 @@ export type ImportStep = 'select' | 'configure' | 'conflicts' | 'importing' | 'c
 export function useChromeBookmarkImport({
   getChromeBookmarks,
   importChromeBookmarks,
-  aiApiKey,
+  aiReady,
 }: UseChromeBookmarkImportProps) {
   const [step, setStep] = useState<ImportStep>('select');
   const [chromeBookmarks, setChromeBookmarks] = useState<ChromeBookmarkNode[]>([]);
@@ -171,7 +172,7 @@ export function useChromeBookmarkImport({
     conflicts,
     isLoading,
     error,
-    aiApiKey,
+    aiReady,
     loadChromeBookmarks,
     handleFolderToggle,
     handleSelectAll,

@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { X, Upload, AlertCircle, Sparkles } from 'lucide-react';
 import { useBookmarkStore } from '../store/index';
+import { isAIConfigured } from '../core/ai';
 import BookmarkConflictResolver from './BookmarkConflictResolver';
 import { useChromeBookmarkImport } from './chrome-import/useChromeBookmarkImport';
 import { FolderSelectStep } from './chrome-import/steps/FolderSelectStep';
@@ -31,7 +32,7 @@ const ChromeBookmarkImport: React.FC<ChromeBookmarkImportProps> = ({
     conflicts,
     isLoading,
     error,
-    aiApiKey,
+    aiReady,
     loadChromeBookmarks,
     handleFolderToggle,
     handleSelectAll,
@@ -42,7 +43,7 @@ const ChromeBookmarkImport: React.FC<ChromeBookmarkImportProps> = ({
   } = useChromeBookmarkImport({
     getChromeBookmarks,
     importChromeBookmarks,
-    aiApiKey: settings.aiApiKey,
+    aiReady: isAIConfigured(settings),
   });
 
   useEffect(() => {
@@ -102,7 +103,7 @@ const ChromeBookmarkImport: React.FC<ChromeBookmarkImportProps> = ({
             <ConfigureStep
               selectedFolders={selectedFolders}
               importOptions={importOptions}
-              aiApiKey={aiApiKey}
+              aiReady={aiReady}
               onUpdateOption={updateImportOption}
             />
           )}

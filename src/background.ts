@@ -11,7 +11,7 @@ import {
   buildLinkCheckRuntimeOptions,
   orderBookmarksByIds
 } from './utils/linkCheck.js';
-import { AIService } from './services/ai.js';
+import { aiBridge } from './core/ai/index.js';
 import { tagService } from './services/tagService.js';
 import {
   registerBookmarkTabRedirectWatcher,
@@ -783,14 +783,11 @@ async function handleAnalyzePage(data: any, sendResponse: (response: any) => voi
 async function analyzeContentWithAI(content: string, url: string, pageAnalysis?: any): Promise<AIAnalysisResult> {
   const settings = await settingsStorage.getSettings();
 
-  const ai = AIService.getInstance();
-  await ai.initialize(settings);
-
   const categories = await categoryStorage.getAll();
   const bookmarks = await bookmarkStorage.getBookmarks();
   const categoryContext = buildCategoryArchiveContext({ categories, bookmarks });
 
-  return await ai.analyzeContent(content, url, pageAnalysis, categoryContext);
+  return await aiBridge.analyzeContent(settings, content, url, pageAnalysis, categoryContext);
 }
 
 // 获取书签

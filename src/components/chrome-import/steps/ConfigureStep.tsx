@@ -5,14 +5,15 @@ import type { SyncOptions } from '../../../types/index';
 interface ConfigureStepProps {
   selectedFolders: string[];
   importOptions: SyncOptions;
-  aiApiKey?: string;
+  /** AI 是否已配置（当前生效供应商含 API Key） */
+  aiReady?: boolean;
   onUpdateOption: <K extends keyof SyncOptions>(key: K, value: SyncOptions[K]) => void;
 }
 
 export const ConfigureStep: React.FC<ConfigureStepProps> = ({
   selectedFolders,
   importOptions,
-  aiApiKey,
+  aiReady,
   onUpdateOption,
 }) => {
   return (
@@ -65,12 +66,12 @@ export const ConfigureStep: React.FC<ConfigureStepProps> = ({
             type="checkbox"
             checked={importOptions.enableAIAnalysis}
             onChange={(e) => onUpdateOption('enableAIAnalysis', e.target.checked)}
-            disabled={!aiApiKey}
+            disabled={!aiReady}
             className="w-4 h-4 text-primary border-gray-300 rounded focus:ring-primary disabled:opacity-50"
           />
         </div>
 
-        {!aiApiKey && importOptions.enableAIAnalysis && (
+        {!aiReady && importOptions.enableAIAnalysis && (
           <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-md p-3">
             <div className="flex items-center gap-2">
               <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400" />

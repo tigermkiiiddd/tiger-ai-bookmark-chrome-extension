@@ -42,7 +42,7 @@ export interface OrganizerAction {
 export interface OrganizerUsage {
   /** 上游最近一次成功调用返回的 usage.prompt_tokens（真实上下文占用） */
   promptTokens: number;
-  /** 本次会话解析出的模型最大上下文（settings.aiMaxContextTokens，回退默认值） */
+  /** 本次会话解析出的模型最大上下文（当前生效供应商的 maxContextTokens，回退默认值） */
   maxContext: number;
   /** maxContext 是否来自用户设置（false = 未配置，用的默认回退值） */
   fromSettings: boolean;

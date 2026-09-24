@@ -1,4 +1,4 @@
-import { AIService } from '../../services/ai';
+import { aiBridge } from '../../core/ai';
 import { bookmarkService } from '../../services/bookmark';
 import { screenshotService } from '../../services/screenshotService';
 import { mergeWithFilteredBookmarks } from '../actions/filterActions';
@@ -22,8 +22,6 @@ import {
   markBookmarkArchivedPatch,
 } from '../../utils/bookmarkArchive';
 
-const aiService = AIService.getInstance();
-
 const MAX_CONCURRENT_ARCHIVE = 4;
 const CONCURRENT_STAGGER_MS = 500;
 
@@ -38,7 +36,7 @@ export const aiArchiveInitialState = {
     failureCount: 0,
     skippedCount: 0,
     completedCount: 0,
-    errors: [] as any[],
+    errors: [] as Array<{ bookmarkId: string; message: string; retryCount: number; timestamp: number }>,
     startTime: 0,
     estimatedTimeRemaining: 0,
     processedIds: [] as string[],
@@ -62,9 +60,9 @@ export const aiArchiveInitialState = {
     processed: 0,
     total: 0,
     currentBookmark: '',
-    errors: [] as any[]
+    errors: [] as Array<{ bookmarkId: string; message: string }>
   },
-  lastBatchResult: null as any,
+  lastBatchResult: null as import('../../types').BatchResult | null,
   showRecoveryModal: false,
   recoveryInfo: null as any,
 };
@@ -113,16 +111,14 @@ export function createAIArchiveSlice(
   return {
     analyzeWithAI: async (url: string, content?: string) => {
       const { settings, tags } = get();
-      await aiService.initialize(settings);
       const categoryContext = buildCategoryArchiveContext(get());
-      return await aiService.analyzeContent(content || url, url, undefined, categoryContext, tags);
+      return await aiBridge.analyzeContent(settings, content || url, url, undefined, categoryContext, tags);
     },
 
     autoTagBookmark: async (id: string, content: string, url: string) => {
       set({ error: null });
       try {
         const { settings, bookmarks } = get();
-        await aiService.initialize(settings);
 
         let bookmark = bookmarks.find((b: any) => b.id === id);
         if (!bookmark) {
@@ -141,7 +137,7 @@ export function createAIArchiveSlice(
         const tagCounts = await tagService.getTagCounts();
         console.debug('🤖 AI归档开始:', { id, content: content?.substring(0, 100), url });
 
-        const result = await aiService.analyzeContent(content, url, undefined, categoryContext, tags, tagCounts);
+        const result = await aiBridge.analyzeContent(settings, content, url, undefined, categoryContext, tags, tagCounts);
 
         console.debug('🤖 AI分析结果:', {
           tags: result.tags,
@@ -243,7 +239,7 @@ export function createAIArchiveSlice(
       }
 
       try {
-        await aiService.initialize(settings);
+        await aiBridge.ensureReady(settings);
 
         if (!get().aiArchiveProgress?.isActive) {
           return;

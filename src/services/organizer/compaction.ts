@@ -1,5 +1,5 @@
 /** 历史压缩（Compact）：中段替换为 LLM 结构化摘要 + 可执行状态提取 */
-import { aiChatService } from '../ai';
+import { aiBridge, resolveActiveProvider, type Settings } from '../../core/ai';
 import { capResult } from './toolSchemas';
 import { COMPACT_RATIO, COMPACT_RETRY, DEFAULT_MAX_CONTEXT } from './constants';
 import type { AgentMessage, OrganizerAction } from '../../types/organizer';
@@ -16,8 +16,9 @@ const COMPACT_INSTRUCTION = `你是书签整理助手的上下文压缩模块。
 对话内容：
 `;
 
-async function summarizeMiddle(middleText: string, signal?: AbortSignal): Promise<string> {
-  const res = await aiChatService.chatWithTools(
+async function summarizeMiddle(middleText: string, settings: Settings, signal?: AbortSignal): Promise<string> {
+  const res = await aiBridge.chatWithTools(
+    settings,
     [{ role: 'user', content: COMPACT_INSTRUCTION + middleText }],
     [],
     { temperature: 0.2, maxTokens: 800, signal }
@@ -40,7 +41,12 @@ function extractActionState(log: OrganizerAction[]): string {
  * 中段替换为「LLM 结构化摘要 + 可执行状态提取」。
  * LLM 摘要失败 → 重试；多次仍失败则抛错（不用代码兜语义的底）。
  */
-export async function compactHistory(messages: AgentMessage[], log: OrganizerAction[], signal?: AbortSignal): Promise<AgentMessage[]> {
+export async function compactHistory(
+  messages: AgentMessage[],
+  log: OrganizerAction[],
+  settings: Settings,
+  signal?: AbortSignal
+): Promise<AgentMessage[]> {
   const firstUserIdx = messages.findIndex((m) => m.role === 'user');
   if (firstUserIdx < 0) throw new Error('对话中没有用户消息，无法压缩');
 
@@ -76,7 +82,7 @@ export async function compactHistory(messages: AgentMessage[], log: OrganizerAct
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < COMPACT_RETRY; attempt++) {
     try {
-      summary = await summarizeMiddle(middleText, signal);
+      summary = await summarizeMiddle(middleText, settings, signal);
       break;
     } catch (e) {
       lastErr = e;
@@ -112,9 +118,9 @@ export function isAbortError(e: unknown): boolean {
   return e instanceof Error && e.name === 'AbortError';
 }
 
-/** 从 settings 解析模型最大上下文（未配置时回退默认值） */
-export function resolveMaxContext(settings: any): { maxContext: number; fromSettings: boolean } {
-  const declared = Number(settings?.aiMaxContextTokens);
+/** 从 settings 解析当前生效供应商的模型最大上下文（未配置时回退默认值） */
+export function resolveMaxContext(settings: Settings): { maxContext: number; fromSettings: boolean } {
+  const declared = Number(resolveActiveProvider(settings)?.maxContextTokens);
   const fromSettings = Number.isFinite(declared) && declared > 0;
   return { maxContext: fromSettings ? declared : DEFAULT_MAX_CONTEXT, fromSettings };
 }
