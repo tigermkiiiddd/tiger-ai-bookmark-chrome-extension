@@ -1,10 +1,14 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { Settings, Grid, List, Search, Moon, Sun, Laptop, Plus } from 'lucide-react';
 import { useBookmarkStore } from '../store/index';
+import {
+  ORGANIZER_PANEL_DEFAULT_WIDTH,
+  clampOrganizerPanelWidth,
+} from '../store/slices/organizerSlice';
 import Sidebar from './sidebar';
 import Header from './Header';
-import { OrganizeAgentView } from './organize/OrganizeAgentView';
+import { AgentChatPanel } from './common/AgentChatPanel';
 
 const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const location = useLocation();
@@ -16,6 +20,27 @@ const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const sidebarOpen = useBookmarkStore(s => s.sidebarOpen);
   const setSidebarOpen = useBookmarkStore(s => s.setSidebarOpen);
   const organizerPanelOpen = useBookmarkStore(s => s.organizerPanelOpen);
+  const organizerPanelWidth = useBookmarkStore(s => s.organizerPanelWidth);
+  const setOrganizerPanelWidth = useBookmarkStore(s => s.setOrganizerPanelWidth);
+  const [isResizingPanel, setIsResizingPanel] = useState(false);
+
+  // 拖拽左缘手柄调整侧边栏宽度；双击恢复默认
+  const startPanelResize = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsResizingPanel(true);
+    document.body.classList.add('organizer-resizing');
+    const onMove = (ev: MouseEvent) => {
+      setOrganizerPanelWidth(window.innerWidth - ev.clientX);
+    };
+    const onUp = () => {
+      setIsResizingPanel(false);
+      document.body.classList.remove('organizer-resizing');
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }, [setOrganizerPanelWidth]);
   const savePageState = useBookmarkStore(s => s.savePageState);
   const restorePageState = useBookmarkStore(s => s.restorePageState);
 
@@ -149,15 +174,26 @@ const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
         </main>
       </div>
 
-      {/* Organizer Panel（右侧可收起侧边栏） */}
+      {/* Organizer Panel（右侧可收起侧边栏，宽度可拖拽调整） */}
       <aside
+        style={organizerPanelOpen ? { width: clampOrganizerPanelWidth(organizerPanelWidth) } : undefined}
         className={`${
-          organizerPanelOpen ? 'w-[400px] xl:w-[440px]' : 'w-0'
-        } flex-shrink-0 bg-white dark:bg-gray-800 border-l border-gray-200 dark:border-gray-700 transition-all duration-300 overflow-hidden`}
+          organizerPanelOpen ? '' : 'w-0'
+        } relative flex-shrink-0 bg-white dark:bg-gray-800 border-l border-gray-200 dark:border-gray-700 overflow-hidden ${
+          isResizingPanel ? '' : 'transition-all duration-300'
+        }`}
       >
-        <div className="h-full w-[400px] xl:w-[440px]">
-          <OrganizeAgentView />
+        <div className="h-full" style={organizerPanelOpen ? { width: clampOrganizerPanelWidth(organizerPanelWidth) } : undefined}>
+          <AgentChatPanel />
         </div>
+        {organizerPanelOpen && (
+          <div
+            className={`organizer-resize-handle ${isResizingPanel ? 'is-resizing' : ''}`}
+            onMouseDown={startPanelResize}
+            onDoubleClick={() => setOrganizerPanelWidth(ORGANIZER_PANEL_DEFAULT_WIDTH)}
+            title="拖拽调整宽度，双击恢复默认"
+          />
+        )}
       </aside>
     </div>
   );

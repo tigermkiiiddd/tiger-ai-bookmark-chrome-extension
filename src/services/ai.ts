@@ -1074,7 +1074,7 @@ export class AIChatService {
   async chatWithTools(
     messages: ChatMessage[],
     tools: ToolDefinition[],
-    opts?: { temperature?: number; maxTokens?: number; systemPrompt?: string }
+    opts?: { temperature?: number; maxTokens?: number; systemPrompt?: string; signal?: AbortSignal }
   ): Promise<ChatCompletionMessage> {
     if (!this.config) throw new Error('AI服务未初始化');
 
@@ -1123,6 +1123,9 @@ export class AIChatService {
     for (let attempt = 0; attempt <= defaultMaxRetries; attempt++) {
       const controller = new AbortController();
       const timer = timeout > 0 ? setTimeout(() => controller.abort(), timeout) : undefined;
+      // 外部信号（用户停止）与内部超时共用同一个 controller
+      const onExternalAbort = () => controller.abort();
+      opts?.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
       try {
         const url = `${this.config.baseUrl}/v1/chat/completions`;
@@ -1171,7 +1174,13 @@ export class AIChatService {
         return { content, toolCalls, reasoningContent, usage: data.usage };
       } catch (error) {
         clearTimeout(timer);
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
         const msg = (error as Error).message || '';
+
+        // 用户手动停止：原样抛出 AbortError，调用方据此安静收尾（不重试、不当超时）
+        if (opts?.signal?.aborted) {
+          throw new DOMException('Aborted by user', 'AbortError');
+        }
 
         // 请求超时（仅云端有超时）：重试只会让排队更久，直接失败
         if (timeout > 0 && (error as Error).name === 'AbortError') {

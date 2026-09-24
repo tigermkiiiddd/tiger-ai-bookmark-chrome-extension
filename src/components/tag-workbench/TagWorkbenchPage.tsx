@@ -6,12 +6,11 @@ import { tagService } from '../../services/tagService';
 import { buildTagPathByIdMap } from '../../utils/tagPath';
 import type { TagTreeNode } from '../../types';
 import { TagWorkbenchToolbar } from './TagWorkbenchToolbar';
-import { TagAgentView } from './TagAgentView';
 import { TagTreeView } from './TagTreeView';
 import { AICategorySuggestionsView } from './AICategorySuggestionsView';
 import { TagDetailPanel } from './TagDetailPanel';
 
-type ViewTab = 'agent' | 'tree' | 'ai-categories';
+type ViewTab = 'tree' | 'ai-categories';
 
 const TagWorkbenchPage: React.FC = () => {
   usePageState();
@@ -20,7 +19,7 @@ const TagWorkbenchPage: React.FC = () => {
   const bookmarks = useBookmarkStore(s => s.bookmarks);
   const categories = useBookmarkStore(s => s.categories);
 
-  const [activeView, setActiveView] = useState<ViewTab>('agent');
+  const [activeView, setActiveView] = useState<ViewTab>('tree');
   const [selectedTagId, setSelectedTagId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [tagTree, setTagTree] = useState<TagTreeNode[]>([]);
@@ -89,17 +88,6 @@ const TagWorkbenchPage: React.FC = () => {
 
       <div className="flex-1 flex flex-col lg:flex-row overflow-hidden min-h-0">
         <div className="flex-1 overflow-hidden relative min-w-0">
-          {activeView === 'agent' && (
-            <TagAgentView
-              tags={tags}
-              tagCounts={tagCounts}
-              tagPathMap={tagPathMap}
-              searchQuery={searchQuery}
-              selectedTagId={selectedTagId}
-              onTagSelect={handleTagSelect}
-            />
-          )}
-
           {activeView === 'tree' && (
             <div className="h-full overflow-y-auto p-4">
               <TagTreeView

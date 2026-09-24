@@ -1,9 +1,11 @@
-import { AIChatService, type ChatMessage, type ToolDefinition } from '../../services/ai';
+import { AIChatService, type ChatMessage } from '../../services/ai';
+import { TAG_TOOLS, executeTagTool, windowArgs } from '../../services/organizerTagTools';
 import { tagService } from '../../services/tagService';
 import { categoryService } from '../../services/category';
 import { tagStorage } from '../../core/storage/tagStorage';
 import { bookmarkStorage } from '../../core/storage/bookmarks';
 import { categoryStorage } from '../../core/storage/categories';
+import { chromeStorage } from '../../core/storage/chrome';
 import { analyzeDuplicates } from '../../services/deduplication';
 import { buildTagPathByIdMap } from '../../utils/tagPath';
 import {
@@ -13,12 +15,12 @@ import {
   buildCategoryPathByIdMap,
 } from '../../utils/categoryTreeBuilder';
 import type { Bookmark, Category, Tag } from '../../types';
-import {
-  TAG_AGENT_TOOLS,
-  executeTool as executeTagAgentTool,
-  type AgentMessage,
-  type AgentAction,
-} from './tagAgentSlice';
+import type {
+  AgentMessage,
+  OrganizerAction,
+  OrganizerSession,
+  OrganizerUsage,
+} from '../../types/organizer';
 
 const aiChatService = AIChatService.getInstance();
 
@@ -27,68 +29,50 @@ const aiChatService = AIChatService.getInstance();
 const MAX_RESULT_CHARS = 4000; // 单个工具结果上限（滑动窗口契约）
 const MAX_BATCH = 50; // 写操作批量上限
 const MAX_DELETE_BATCH = 20; // delete_bookmarks 批量上限
-const MAX_ITERATIONS = 8;
+const MAX_ITERATIONS = 99;
 const COMPACT_RATIO = 0.8; // prompt_tokens ≥ 模型最大上下文 × 80% 时压缩
 // 未配置模型上限时的回退值：取大不取小（宁可少压也不早压）；真实超限由上游报错触发强制压缩兜底
 const DEFAULT_MAX_CONTEXT = 131072;
 const COMPACT_RETRY = 3;
 
-// ─── 类型 ───
+// 会话持久化
+const SESSIONS_STORAGE_KEY = 'organizerSessions';
+const MAX_SESSIONS = 30; // 最多保留的会话数（超出丢最旧）
+const MAX_SESSION_MESSAGES = 200; // 单会话持久化的消息上限（按 user 消息边界截断）
+const SESSIONS_SAVE_DEBOUNCE = 800;
 
-export interface OrganizerAction {
-  id: string;
-  type:
-    | 'move_bookmarks'
-    | 'add_tags'
-    | 'remove_tags'
-    | 'create_category'
-    | 'merge_categories'
-    | 'archive_bookmarks'
-    | 'restore_bookmarks'
-    | 'delete_bookmarks'
-    // 委托给标签 agent 的动作类型（撤销逻辑同 tagAgent）
-    | 'rename_tag'
-    | 'merge_tags'
-    | 'move_tag'
-    | 'delete_tags';
-  params: Record<string, unknown>;
-  result: string;
-  timestamp: number;
-  status: 'executed' | 'confirmed' | 'rejected';
-  undoData?: Record<string, unknown>;
-}
-
-export interface OrganizerUsage {
-  /** 上游最近一次成功调用返回的 usage.prompt_tokens（真实上下文占用） */
-  promptTokens: number;
-  /** 本次会话解析出的模型最大上下文（settings.aiMaxContextTokens，回退默认值） */
-  maxContext: number;
-  /** maxContext 是否来自用户设置（false = 未配置，用的默认回退值） */
-  fromSettings: boolean;
-}
+export type { OrganizerAction, OrganizerSession, OrganizerUsage, AgentMessage };
 
 export interface OrganizerState {
-  organizerMessages: AgentMessage[];
+  /** 会话列表（渲染时按 updatedAt 倒序） */
+  organizerSessions: OrganizerSession[];
+  organizerActiveSessionId: string | null;
   isOrganizerProcessing: boolean;
   organizerError: string | null;
-  organizerActionLog: OrganizerAction[];
   /** 右侧智能整理侧边栏是否展开 */
   organizerPanelOpen: boolean;
-  /** 最近一次上游 usage（供前端显示上下文用量进度） */
-  organizerUsage: OrganizerUsage | null;
-  /** 最近一次成功压缩的时间戳 */
-  organizerCompactedAt: number | null;
+  /** 右侧智能整理侧边栏宽度（px，可拖拽调整，随 store persist 持久化） */
+  organizerPanelWidth: number;
 }
 
 export const organizerInitialState: OrganizerState = {
-  organizerMessages: [],
+  organizerSessions: [],
+  organizerActiveSessionId: null,
   isOrganizerProcessing: false,
   organizerError: null,
-  organizerActionLog: [],
   organizerPanelOpen: false,
-  organizerUsage: null,
-  organizerCompactedAt: null,
+  organizerPanelWidth: 400,
 };
+
+/** 侧边栏宽度允许范围（px） */
+export const ORGANIZER_PANEL_MIN_WIDTH = 320;
+export const ORGANIZER_PANEL_MAX_WIDTH = 800;
+export const ORGANIZER_PANEL_DEFAULT_WIDTH = 400;
+
+export function clampOrganizerPanelWidth(width: number): number {
+  const max = Math.max(ORGANIZER_PANEL_MIN_WIDTH, Math.min(ORGANIZER_PANEL_MAX_WIDTH, window.innerWidth - 320));
+  return Math.min(Math.max(Math.round(width), ORGANIZER_PANEL_MIN_WIDTH), max);
+}
 
 // ─── System Prompt ───
 
@@ -122,9 +106,9 @@ const ORGANIZER_SYSTEM_PROMPT = `你是 TIGERMARK 智能整理助手，负责统
 
 // ─── 工具 Schema ───
 
-const ORGANIZER_TOOLS: ToolDefinition[] = [
+const ORGANIZER_TOOLS = [
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'list_bookmarks',
       description: '按条件列出书签（滑动窗口）。返回 [total=N][窗口 a-b]，用 offset/limit 翻页。每行含 id、标题、url、分类路径、标签路径。',
@@ -143,7 +127,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'get_bookmark_details',
       description: '批量查看书签完整详情（含描述、创建时间、归档状态）。最多 10 个。',
@@ -157,7 +141,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'list_categories',
       description: '查看分类树（含每类书签数，滑动窗口）。返回 [totalNodes=N][窗口 a-b]，用 offset/limit 按节点翻页。',
@@ -171,7 +155,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'find_duplicates',
       description: '查找书签级重复/相似组（URL 相同或仅分页参数不同；滑动窗口）。返回 [totalGroups=N][窗口 a-b]，用 offset/limit 翻页。每组最多 3 个样本。不含"同主题不同 URL"——那类结构性冗余请用 find_structure_overlap。',
@@ -185,7 +169,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'find_structure_overlap',
       description: '查找分类/标签命名相同或包含的组（结构性冗余，如 "Unity教程" vs "unity教程"、"前端" vs "前端开发"），用于合并同义结构。与书签 URL 重复无关。滑动窗口：返回 [totalGroups=N][窗口 a-b]，用 offset/limit 翻页。',
@@ -200,7 +184,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'move_bookmarks_to_category',
       description: `批量移动书签到指定分类（最多 ${MAX_BATCH} 个/次）。categoryPath 必须已存在，否则先用 create_category。`,
@@ -215,7 +199,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'add_tags_to_bookmarks',
       description: `批量给书签加标签（最多 ${MAX_BATCH} 个书签/次）。tagPaths 支持 "a/b/c"，不存在的会自动创建。`,
@@ -230,7 +214,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'remove_tags_from_bookmarks',
       description: `批量移除书签上的标签（最多 ${MAX_BATCH} 个书签/次）。`,
@@ -245,7 +229,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'create_category',
       description: '按路径创建分类（如 "技术/AI"，逐段建树；已存在的层级会复用）。',
@@ -259,7 +243,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'merge_categories',
       description: '把一个分类合并进另一个：源分类下的书签移到目标，源分类被删除。源分类不能有子分类。不支持自动撤销。',
@@ -274,7 +258,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'archive_bookmarks',
       description: `批量归档书签（最多 ${MAX_BATCH} 个/次）。归档后默认不出现在普通列表。`,
@@ -288,7 +272,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'restore_bookmarks',
       description: `批量恢复已归档书签（最多 ${MAX_BATCH} 个/次）。`,
@@ -302,7 +286,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
     },
   },
   {
-    type: 'function',
+    type: 'function' as const,
     function: {
       name: 'delete_bookmarks',
       description: `永久删除书签（最多 ${MAX_DELETE_BATCH} 个/次，超出请分批调用）。仅当用户明确要求删除时使用。`,
@@ -317,8 +301,7 @@ const ORGANIZER_TOOLS: ToolDefinition[] = [
   },
 ];
 
-const ORGANIZER_TAG_TOOL_NAMES = TAG_AGENT_TOOLS.map((t) => t.function.name);
-const ALL_ORGANIZER_TOOLS: ToolDefinition[] = [...ORGANIZER_TOOLS, ...TAG_AGENT_TOOLS];
+const ALL_ORGANIZER_TOOLS = [...ORGANIZER_TOOLS, ...TAG_TOOLS];
 
 // ─── 工具函数 ───
 
@@ -414,13 +397,6 @@ function resolveBookmarks(args: Record<string, unknown>, state: any): Bookmark[]
   return all.filter((b) => idSet.has(b.id) || (b.url && urlSet.has(b.url.trim().toLowerCase())));
 }
 
-function windowArgs(args: Record<string, unknown>, defaultLimit: number, maxLimit: number) {
-  const offset = Math.max(0, parseInt(String(args.offset ?? '0'), 10) || 0);
-  let limit = parseInt(String(args.limit ?? String(defaultLimit)), 10);
-  if (!Number.isFinite(limit) || limit < 1) limit = defaultLimit;
-  return { offset, limit: Math.min(limit, maxLimit) };
-}
-
 function bookmarkLine(b: Bookmark, catPathMap: Map<string, string>, tagPathMap: Map<string, string>): string {
   const cat = b.categoryId ? catPathMap.get(b.categoryId) : undefined;
   const tags = (b.tagIds || []).map((id) => tagPathMap.get(id)).filter(Boolean).join(', ');
@@ -436,9 +412,9 @@ export async function executeOrganizerTool(
   onAction?: (action: OrganizerAction) => void,
   storeSet?: (partial: any) => void
 ): Promise<string> {
-  // 标签工具 → 委托给 tagAgent 的执行器（撤销逻辑在 slice 层统一处理）
-  if (ORGANIZER_TAG_TOOL_NAMES.includes(name)) {
-    return executeTagAgentTool(name, args, storeGet, (a: AgentAction) => onAction?.(a));
+  // 标签工具 → 委托给标签工具执行器（撤销逻辑在 slice 层统一处理）
+  if (TAG_TOOLS.some((t) => t.function.name === name)) {
+    return executeTagTool(name, args, storeGet, onAction);
   }
 
   const state = storeGet();
@@ -497,7 +473,7 @@ export async function executeOrganizerTool(
         list = list.filter((b) => b.status === args.status);
       }
 
-      const catPathMap = buildCategoryPathMap(categories);
+      const catPathMap = buildCategoryPathByIdMap(categories);
       const tagPathMap = buildTagPathByIdMap(state.tags || []);
       const total = list.length;
       const slice = list.slice(offset, offset + limit);
@@ -514,7 +490,7 @@ export async function executeOrganizerTool(
       const all: Bookmark[] = state.bookmarks || [];
       const found = all.filter((b) => idSet.has(b.id) || (b.url && urlSet.has(b.url.trim().toLowerCase())));
       if (found.length === 0) return '未找到对应书签';
-      const catPathMap = buildCategoryPathMap(state.categories || []);
+      const catPathMap = buildCategoryPathByIdMap(state.categories || []);
       const tagPathMap = buildTagPathByIdMap(state.tags || []);
       const lines = found.map((b) => {
         const cat = b.categoryId ? catPathMap.get(b.categoryId) : undefined;
@@ -777,9 +753,46 @@ export async function executeOrganizerTool(
   }
 }
 
-// 分类 id → 完整路径（复用 categoryTreeBuilder 的 buildCategoryPathByIdMap）
-function buildCategoryPathMap(categories: Category[]): Map<string, string> {
-  return buildCategoryPathByIdMap(categories);
+// ─── 会话持久化 ───
+
+let persistTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 单会话消息截断：从前往后找到 user 消息边界，保证 assistant+tool 配对完整 */
+function trimMessagesAtUserBoundary(messages: AgentMessage[], max = MAX_SESSION_MESSAGES): AgentMessage[] {
+  if (messages.length <= max) return messages;
+  let start = messages.length - max;
+  while (start > 0 && messages[start].role !== 'user') start--;
+  return messages.slice(start);
+}
+
+function trimSessionsForSave(sessions: OrganizerSession[]): OrganizerSession[] {
+  return [...sessions]
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, MAX_SESSIONS)
+    .map((s) => ({ ...s, messages: trimMessagesAtUserBoundary(s.messages) }));
+}
+
+function scheduleSessionsPersist(sessions: OrganizerSession[]): void {
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    void chromeStorage
+      .set({ [SESSIONS_STORAGE_KEY]: { version: 1, sessions: trimSessionsForSave(sessions) } })
+      .catch((e) => console.error('保存整理会话失败:', e));
+  }, SESSIONS_SAVE_DEBOUNCE);
+}
+
+function createSession(): OrganizerSession {
+  const now = Date.now();
+  return {
+    id: `orgSess_${now}_${Math.random().toString(36).slice(2, 8)}`,
+    title: '',
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+    actionLog: [],
+    usage: null,
+    compactedAt: null,
+  };
 }
 
 // ─── Compact：按模型声明的最大上下文 × 80% 触发 ───
@@ -796,11 +809,11 @@ const COMPACT_INSTRUCTION = `你是书签整理助手的上下文压缩模块。
 对话内容：
 `;
 
-async function summarizeMiddle(middleText: string): Promise<string> {
+async function summarizeMiddle(middleText: string, signal?: AbortSignal): Promise<string> {
   const res = await aiChatService.chatWithTools(
     [{ role: 'user', content: COMPACT_INSTRUCTION + middleText }],
     [],
-    { temperature: 0.2, maxTokens: 800 }
+    { temperature: 0.2, maxTokens: 800, signal }
   );
   const text = (res.content || '').trim();
   if (!text) throw new Error('压缩摘要为空');
@@ -820,7 +833,7 @@ function extractActionState(log: OrganizerAction[]): string {
  * 中段替换为「LLM 结构化摘要 + 可执行状态提取」。
  * LLM 摘要失败 → 重试；多次仍失败则抛错（不用代码兜语义的底）。
  */
-async function compactHistory(messages: AgentMessage[], log: OrganizerAction[]): Promise<AgentMessage[]> {
+async function compactHistory(messages: AgentMessage[], log: OrganizerAction[], signal?: AbortSignal): Promise<AgentMessage[]> {
   const firstUserIdx = messages.findIndex((m) => m.role === 'user');
   if (firstUserIdx < 0) throw new Error('对话中没有用户消息，无法压缩');
 
@@ -856,13 +869,15 @@ async function compactHistory(messages: AgentMessage[], log: OrganizerAction[]):
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < COMPACT_RETRY; attempt++) {
     try {
-      summary = await summarizeMiddle(middleText);
+      summary = await summarizeMiddle(middleText, signal);
       break;
     } catch (e) {
       lastErr = e;
+      if (isAbortError(e)) break; // 用户停止：不重试，原样上抛
     }
   }
   if (!summary) {
+    if (isAbortError(lastErr)) throw lastErr;
     throw new Error(
       `上下文压缩失败（已重试 ${COMPACT_RETRY} 次）: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`
     );
@@ -885,14 +900,26 @@ function isContextOverflowError(message: string): boolean {
   );
 }
 
+/** 用户手动停止时 fetch/chatWithTools 抛出的中断错误 */
+function isAbortError(e: unknown): boolean {
+  return e instanceof Error && e.name === 'AbortError';
+}
+
+// 当前循环的中止控制器（模块级，非持久化；stopOrganizerProcessing 通过它中断循环）
+let activeOrganizerAbort: AbortController | null = null;
+
 // ─── ReAct 循环 ───
+
+type SessionPatcher = (patch: Partial<OrganizerSession>) => void;
 
 async function runOrganizerLoop(
   initialMessages: AgentMessage[],
   storeGet: () => any,
   storeSet: (partial: any) => void,
-  onUpdate: (msgs: AgentMessage[]) => void,
-  onAction?: (action: OrganizerAction) => void
+  patchSession: SessionPatcher,
+  getActionLog: () => OrganizerAction[],
+  onAction: ((action: OrganizerAction) => void) | undefined,
+  signal: AbortSignal
 ): Promise<void> {
   const settings = storeGet().settings;
   await aiChatService.initialize(settings);
@@ -942,8 +969,7 @@ async function runOrganizerLoop(
   const applyCompaction = (compacted: AgentMessage[]) => {
     currentMessages = compacted;
     chatMessages = toChatMessages(compacted);
-    onUpdate(compacted);
-    storeSet({ organizerCompactedAt: Date.now() });
+    patchSession({ messages: compacted, compactedAt: Date.now() });
     // 以压缩后新调用的 usage 为准，避免旧的高值导致下一轮立即再压
     lastPromptTokens = undefined;
   };
@@ -951,72 +977,113 @@ async function runOrganizerLoop(
   type ChatResponse = Awaited<ReturnType<typeof aiChatService.chatWithTools>>;
   const doChatCall = async (): Promise<ChatResponse> => {
     try {
-      return await aiChatService.chatWithTools(chatMessages, ALL_ORGANIZER_TOOLS);
+      return await aiChatService.chatWithTools(chatMessages, ALL_ORGANIZER_TOOLS, { signal });
     } catch (err) {
+      if (isAbortError(err)) throw err; // 用户停止：直接上抛，不走压缩重试
       const msg = err instanceof Error ? err.message : String(err);
       if (!isContextOverflowError(msg)) throw err;
       // 上游报上下文超限（常见于未配置/低估模型上限）：强制压缩后重试一次
-      const compacted = await compactHistory(currentMessages, storeGet().organizerActionLog || []);
+      console.warn('[Organizer] 上游报上下文超限，强制压缩历史后重试');
+      const compacted = await compactHistory(currentMessages, getActionLog(), signal);
       if (compacted === currentMessages) throw err; // 没有可压缩的中段，原样抛出
       applyCompaction(compacted);
-      return aiChatService.chatWithTools(chatMessages, ALL_ORGANIZER_TOOLS);
+      return aiChatService.chatWithTools(chatMessages, ALL_ORGANIZER_TOOLS, { signal });
     }
   };
 
-  for (let i = 0; i < MAX_ITERATIONS; i++) {
-    // Compact：基于上游返回的真实 usage.prompt_tokens，达到模型最大上下文 80% 时压缩
-    if (i > 0 && typeof lastPromptTokens === 'number' && lastPromptTokens >= maxContext * COMPACT_RATIO) {
-      const compacted = await compactHistory(currentMessages, storeGet().organizerActionLog || []);
-      if (compacted !== currentMessages) applyCompaction(compacted);
-    }
+  let iterations = 0;
+  let stopReason: 'completed' | 'max_iterations' | 'aborted' = 'completed';
+  let finalContent = '';
 
-    const response = await doChatCall();
-    if (typeof response.usage?.prompt_tokens === 'number') {
-      lastPromptTokens = response.usage.prompt_tokens;
-      storeSet({ organizerUsage: { promptTokens: lastPromptTokens, maxContext, fromSettings } });
-    }
+  try {
+    for (let i = 0; i < MAX_ITERATIONS; i++) {
+      iterations = i + 1;
+      if (signal.aborted) { stopReason = 'aborted'; break; } // 用户停止
 
-    const assistantMsg: AgentMessage = {
-      id: `assistant_${Date.now()}_${i}`,
-      role: 'assistant',
-      content: response.content || '',
-      toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
-      reasoningContent: response.reasoningContent,
-      timestamp: Date.now(),
-    };
-    currentMessages = [...currentMessages, assistantMsg];
-    onUpdate(currentMessages);
-
-    if (response.toolCalls.length === 0) break;
-
-    const toolResults: { toolCallId: string; name: string; result: string }[] = [];
-    for (const tc of response.toolCalls) {
-      let parsedArgs: Record<string, unknown> = {};
-      try {
-        parsedArgs = JSON.parse(tc.function.arguments);
-      } catch {
-        /* 参数解析失败 → 空参数，执行器会给出明确提示 */
+      // Compact：基于上游返回的真实 usage.prompt_tokens，达到模型最大上下文 80% 时压缩
+      if (i > 0 && typeof lastPromptTokens === 'number' && lastPromptTokens >= maxContext * COMPACT_RATIO) {
+        console.info(`[Organizer] 第 ${i + 1} 轮前触发上下文压缩（prompt ${lastPromptTokens} / max ${maxContext}）`);
+        const compacted = await compactHistory(currentMessages, getActionLog(), signal);
+        if (compacted !== currentMessages) applyCompaction(compacted);
       }
-      const raw = await executeOrganizerTool(tc.function.name, parsedArgs, storeGet, onAction, storeSet);
-      toolResults.push({ toolCallId: tc.id, name: tc.function.name, result: capResult(raw, CAP_HINTS[tc.function.name]) });
-    }
 
-    const toolMsg: AgentMessage = {
-      id: `tool_${Date.now()}_${i}`,
-      role: 'tool',
-      content: toolResults.map((r) => `[${r.name}] ${r.result}`).join('\n\n'),
-      toolResults,
+      let response: ChatResponse;
+      try {
+        response = await doChatCall();
+      } catch (err) {
+        if (isAbortError(err)) break; // 停止请求发生在 LLM 调用中：安静退出
+        throw err;
+      }
+      if (signal.aborted) break; // LLM 调用期间被停止：丢弃本轮响应
+
+      if (typeof response.usage?.prompt_tokens === 'number') {
+        lastPromptTokens = response.usage.prompt_tokens;
+        patchSession({ usage: { promptTokens: lastPromptTokens, maxContext, fromSettings } });
+      }
+
+      const assistantMsg: AgentMessage = {
+        id: `assistant_${Date.now()}_${i}`,
+        role: 'assistant',
+        content: response.content || '',
+        toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
+        reasoningContent: response.reasoningContent,
+        timestamp: Date.now(),
+      };
+      currentMessages = [...currentMessages, assistantMsg];
+      patchSession({ messages: currentMessages });
+
+      if (response.toolCalls.length === 0) break;
+
+      const toolResults: { toolCallId: string; name: string; result: string }[] = [];
+      for (const tc of response.toolCalls) {
+        if (signal.aborted) {
+          // 停止后不再执行剩余工具，但补占位结果，保证 assistant(tool_calls) 与 tool 消息配对完整
+          toolResults.push({ toolCallId: tc.id, name: tc.function.name, result: '（用户已停止，此调用未执行）' });
+          continue;
+        }
+        let parsedArgs: Record<string, unknown> = {};
+        try {
+          parsedArgs = JSON.parse(tc.function.arguments);
+        } catch {
+          /* 参数解析失败 → 空参数，执行器会给出明确提示 */
+        }
+        const raw = await executeOrganizerTool(tc.function.name, parsedArgs, storeGet, onAction, storeSet);
+        toolResults.push({ toolCallId: tc.id, name: tc.function.name, result: capResult(raw, CAP_HINTS[tc.function.name]) });
+      }
+
+      const toolMsg: AgentMessage = {
+        id: `tool_${Date.now()}_${i}`,
+        role: 'tool',
+        content: toolResults.map((r) => `[${r.name}] ${r.result}`).join('\n\n'),
+        toolResults,
+        timestamp: Date.now(),
+      };
+      currentMessages = [...currentMessages, toolMsg];
+      patchSession({ messages: currentMessages });
+
+      const nextAssistant: ChatMessage = { role: 'assistant', content: response.content || '', tool_calls: response.toolCalls };
+      if (response.reasoningContent) nextAssistant.reasoning_content = response.reasoningContent;
+      chatMessages.push(
+        nextAssistant,
+        ...toolResults.map((r): ChatMessage => ({ role: 'tool', content: r.result, tool_call_id: r.toolCallId, name: r.name }))
+      );
+
+      if (signal.aborted) break; // 用户停止：结束本轮循环
+    }
+  } catch (err) {
+    if (!isAbortError(err)) throw err; // 停止发生在压缩/LLM 调用中：安静退出
+  }
+
+  // 停止后留一条可见记录（纯文本 assistant 消息，不携带 tool_calls，序列仍合法）
+  if (signal.aborted) {
+    const stopMsg: AgentMessage = {
+      id: `stopped_${Date.now()}`,
+      role: 'assistant',
+      content: '（已手动停止本轮循环）',
       timestamp: Date.now(),
     };
-    currentMessages = [...currentMessages, toolMsg];
-    onUpdate(currentMessages);
-
-    const nextAssistant: ChatMessage = { role: 'assistant', content: response.content || '', tool_calls: response.toolCalls };
-    if (response.reasoningContent) nextAssistant.reasoning_content = response.reasoningContent;
-    chatMessages.push(
-      nextAssistant,
-      ...toolResults.map((r): ChatMessage => ({ role: 'tool', content: r.result, tool_call_id: r.toolCallId, name: r.name }))
-    );
+    currentMessages = [...currentMessages, stopMsg];
+    patchSession({ messages: currentMessages });
   }
 }
 
@@ -1026,59 +1093,184 @@ export function createOrganizerSlice(
   set: (partial: any) => void,
   get: () => any
 ) {
+  // 会话列表变更统一入口（自动排持久化）
+  const setSessions = (updater: (s: OrganizerState) => OrganizerSession[]) => {
+    set((s: OrganizerState) => {
+      const sessions = updater(s);
+      scheduleSessionsPersist(sessions);
+      return { organizerSessions: sessions };
+    });
+  };
+
+  const patchSession = (sessionId: string, patch: Partial<OrganizerSession>) => {
+    setSessions((s) =>
+      s.organizerSessions.map((sess) =>
+        sess.id === sessionId ? { ...sess, ...patch, updatedAt: Date.now() } : sess
+      )
+    );
+  };
+
+  /** 取当前活跃会话；不存在时创建并激活（用于首次发消息） */
+  const ensureActiveSession = (): OrganizerSession => {
+    const state = get();
+    const existing = state.organizerSessions.find((s: OrganizerSession) => s.id === state.organizerActiveSessionId);
+    if (existing) return existing;
+    const session = createSession();
+    setSessions((s) => [session, ...s.organizerSessions]);
+    set({ organizerActiveSessionId: session.id });
+    return session;
+  };
+
+  // 启动时异步恢复历史会话（旧数据无则空列表）
+  queueMicrotask(() => {
+    void get().loadOrganizerSessions();
+  });
+
   return {
     ...organizerInitialState,
+
+    loadOrganizerSessions: async () => {
+      try {
+        const data = await chromeStorage.get<{ [SESSIONS_STORAGE_KEY]?: { sessions?: OrganizerSession[] } }>([SESSIONS_STORAGE_KEY]);
+        const raw = data[SESSIONS_STORAGE_KEY]?.sessions;
+        const sessions = (Array.isArray(raw) ? raw : []).filter(
+          (s) => s && typeof s.id === 'string' && Array.isArray(s.messages)
+        );
+        setSessions(() => sessions);
+        set((s: OrganizerState) => ({
+          organizerActiveSessionId:
+            s.organizerActiveSessionId && sessions.some((x) => x.id === s.organizerActiveSessionId)
+              ? s.organizerActiveSessionId
+              : sessions[0]?.id ?? null,
+        }));
+      } catch (e) {
+        console.error('加载整理会话失败:', e);
+      }
+    },
+
+    newOrganizerSession: () => {
+      const state = get();
+      if (state.isOrganizerProcessing) return;
+      const active = state.organizerSessions.find((s: OrganizerSession) => s.id === state.organizerActiveSessionId);
+      if (active && active.messages.length === 0) return; // 当前已是空会话，直接复用
+      const session = createSession();
+      setSessions((s) => [session, ...s.organizerSessions]);
+      set({ organizerActiveSessionId: session.id });
+    },
+
+    switchOrganizerSession: (sessionId: string) => {
+      const state = get();
+      if (state.isOrganizerProcessing) return;
+      if (!state.organizerSessions.some((s: OrganizerSession) => s.id === sessionId)) return;
+      set({ organizerActiveSessionId: sessionId });
+    },
+
+    deleteOrganizerSession: (sessionId: string) => {
+      const state = get();
+      if (state.isOrganizerProcessing && sessionId === state.organizerActiveSessionId) return;
+      setSessions((s) => s.organizerSessions.filter((sess) => sess.id !== sessionId));
+      if (state.organizerActiveSessionId === sessionId) {
+        const remaining = get().organizerSessions as OrganizerSession[];
+        const next = [...remaining].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+        set({ organizerActiveSessionId: next?.id ?? null });
+      }
+    },
 
     sendOrganizerMessage: async (text: string) => {
       const state = get();
       if (state.isOrganizerProcessing) return;
+      const session = ensureActiveSession();
+      const sessionId = session.id;
+
       const userMsg: AgentMessage = { id: `user_${Date.now()}`, role: 'user', content: text, timestamp: Date.now() };
-      const newMessages = [...state.organizerMessages, userMsg];
-      set({ organizerMessages: newMessages, isOrganizerProcessing: true, organizerError: null });
+      const newMessages = [...session.messages, userMsg];
+      const title = session.title || text.trim().slice(0, 30);
+
+      patchSession(sessionId, { messages: newMessages, title });
+      set({ isOrganizerProcessing: true, organizerError: null });
+      const abort = new AbortController();
+      activeOrganizerAbort = abort;
       try {
         await runOrganizerLoop(
           newMessages,
           get,
           (p) => set(p),
-          (msgs) => set({ organizerMessages: msgs }),
-          (action) => set((s: OrganizerState) => ({ organizerActionLog: [...s.organizerActionLog, action] }))
+          (patch) => patchSession(sessionId, patch),
+          () =>
+            (get().organizerSessions as OrganizerSession[]).find((s) => s.id === sessionId)?.actionLog ?? [],
+          (action: OrganizerAction) =>
+            setSessions((s) =>
+              s.organizerSessions.map((sess) =>
+                sess.id === sessionId ? { ...sess, actionLog: [...sess.actionLog, action] } : sess
+              )
+            ),
+          abort.signal
         );
       } catch (error) {
         console.error('智能整理对话失败:', error);
         set({ organizerError: error instanceof Error ? error.message : '对话失败' });
       } finally {
+        activeOrganizerAbort = null;
         set({ isOrganizerProcessing: false });
       }
     },
 
+    stopOrganizerProcessing: () => {
+      if (!get().isOrganizerProcessing) return;
+      activeOrganizerAbort?.abort();
+    },
+
     setOrganizerPanelOpen: (open: boolean) => set({ organizerPanelOpen: open }),
 
-    clearOrganizerConversation: () =>
-      set({ organizerMessages: [], organizerError: null, organizerUsage: null, organizerCompactedAt: null }),
+    setOrganizerPanelWidth: (width: number) => set({ organizerPanelWidth: clampOrganizerPanelWidth(width) }),
+
+    clearOrganizerConversation: () => {
+      const state = get();
+      const activeId = state.organizerActiveSessionId;
+      if (!activeId) return;
+      patchSession(activeId, { messages: [], actionLog: [], usage: null, compactedAt: null, title: '' });
+    },
 
     confirmOrganizerAction: (actionId: string) => {
-      set((s: OrganizerState) => ({
-        organizerActionLog: s.organizerActionLog.map((a) =>
-          a.id === actionId ? { ...a, status: 'confirmed' as const } : a
-        ),
-      }));
+      const activeId = get().organizerActiveSessionId;
+      if (!activeId) return;
+      setSessions((s) =>
+        s.organizerSessions.map((sess) =>
+          sess.id === activeId
+            ? {
+                ...sess,
+                actionLog: sess.actionLog.map((a) => (a.id === actionId ? { ...a, status: 'confirmed' as const } : a)),
+              }
+            : sess
+        )
+      );
     },
 
     rejectOrganizerAction: async (actionId: string) => {
       const state = get();
-      const action = state.organizerActionLog.find((a: OrganizerAction) => a.id === actionId);
-      if (!action) return;
-      set((s: OrganizerState) => ({
-        organizerActionLog: s.organizerActionLog.map((a) =>
-          a.id === actionId ? { ...a, status: 'rejected' as const } : a
-        ),
-      }));
+      const activeId = state.organizerActiveSessionId;
+      const session: OrganizerSession | undefined = state.organizerSessions.find((s: OrganizerSession) => s.id === activeId);
+      const action = session?.actionLog.find((a: OrganizerAction) => a.id === actionId);
+      if (!action || !activeId) return;
+      setSessions((s) =>
+        s.organizerSessions.map((sess) =>
+          sess.id === activeId
+            ? {
+                ...sess,
+                actionLog: sess.actionLog.map((a) => (a.id === actionId ? { ...a, status: 'rejected' as const } : a)),
+              }
+            : sess
+        )
+      );
       if (action.undoData) await state.undoOrganizerAction(actionId);
     },
 
     undoOrganizerAction: async (actionId: string) => {
       const state = get();
-      const action = state.organizerActionLog.find((a: OrganizerAction) => a.id === actionId);
+      const session: OrganizerSession | undefined = state.organizerSessions.find(
+        (s: OrganizerSession) => s.id === state.organizerActiveSessionId
+      );
+      const action = session?.actionLog.find((a: OrganizerAction) => a.id === actionId);
       if (!action) return;
       if (!action.undoData) {
         set({ organizerError: '该操作不支持自动撤销，请手动处理' });
@@ -1142,7 +1334,7 @@ export function createOrganizerSlice(
             await state.loadBookmarks({ silent: true });
             break;
           }
-          // ── 委托的标签动作（撤销逻辑同 tagAgent）──
+          // ── 委托的标签动作（撤销逻辑同原标签 agent）──
           case 'rename_tag': {
             await state.renameTag(d.tagId, d.oldName);
             break;
@@ -1173,6 +1365,10 @@ export function createOrganizerSlice(
       }
     },
 
-    clearOrganizerActionLog: () => set({ organizerActionLog: [] }),
+    clearOrganizerActionLog: () => {
+      const activeId = get().organizerActiveSessionId;
+      if (!activeId) return;
+      patchSession(activeId, { actionLog: [] });
+    },
   };
 }

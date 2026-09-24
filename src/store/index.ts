@@ -10,10 +10,8 @@ import { aiArchiveInitialState, createAIArchiveSlice } from './slices/aiArchiveS
 import { createScreenshotSlice } from './slices/screenshotSlice';
 import { aiSuggestionsInitialState, createAISuggestionsSlice } from './slices/aiSuggestionsSlice';
 import { settingsInitialState, createSettingsSlice } from './slices/settingsSlice';
-import { tagAgentInitialState, createTagAgentSlice } from './slices/tagAgentSlice';
-import type { AgentAction, AgentMessage } from './slices/tagAgentSlice';
 import { organizerInitialState, createOrganizerSlice } from './slices/organizerSlice';
-import type { OrganizerAction, OrganizerUsage } from './slices/organizerSlice';
+import type { OrganizerSession } from '../types/organizer';
 import { createSyncSlice } from './slices/syncSlice';
 import { uiInitialState, createUISlice } from './slices/uiSlice';
 
@@ -99,18 +97,12 @@ interface BookmarkStore {
   isGeneratingCategorySuggestions: boolean;
   categorySuggestionError: string | null;
 
-  agentMessages: AgentMessage[];
-  isAgentProcessing: boolean;
-  agentError: string | null;
-  agentActionLog: AgentAction[];
-
-  organizerMessages: AgentMessage[];
+  organizerSessions: OrganizerSession[];
+  organizerActiveSessionId: string | null;
   isOrganizerProcessing: boolean;
   organizerError: string | null;
-  organizerActionLog: OrganizerAction[];
   organizerPanelOpen: boolean;
-  organizerUsage: OrganizerUsage | null;
-  organizerCompactedAt: number | null;
+  organizerPanelWidth: number;
 
   showRecoveryModal: boolean;
   recoveryInfo: {
@@ -171,20 +163,20 @@ interface BookmarkStore {
   applyCategorySuggestion: (suggestionId: string) => Promise<void>;
   rejectCategorySuggestion: (suggestionId: string) => void;
 
-  sendAgentMessage: (text: string) => Promise<void>;
-  clearAgentConversation: () => void;
-  confirmAgentAction: (actionId: string) => void;
-  rejectAgentAction: (actionId: string) => Promise<void>;
-  undoAgentAction: (actionId: string) => Promise<void>;
-  clearAgentActionLog: () => void;
+  loadOrganizerSessions: () => Promise<void>;
+  newOrganizerSession: () => void;
+  switchOrganizerSession: (sessionId: string) => void;
+  deleteOrganizerSession: (sessionId: string) => void;
 
   sendOrganizerMessage: (text: string) => Promise<void>;
+  stopOrganizerProcessing: () => void;
   clearOrganizerConversation: () => void;
   confirmOrganizerAction: (actionId: string) => void;
   rejectOrganizerAction: (actionId: string) => Promise<void>;
   undoOrganizerAction: (actionId: string) => Promise<void>;
   clearOrganizerActionLog: () => void;
   setOrganizerPanelOpen: (open: boolean) => void;
+  setOrganizerPanelWidth: (width: number) => void;
 
   clearLastBatchResult: () => void;
 
@@ -261,7 +253,6 @@ export const useBookmarkStore = create<BookmarkStore>()(
       ...aiSuggestionsInitialState,
       ...settingsInitialState,
       ...uiInitialState,
-      ...tagAgentInitialState,
       ...organizerInitialState,
 
       tags: [],
@@ -325,7 +316,6 @@ export const useBookmarkStore = create<BookmarkStore>()(
       ...createSettingsSlice(set, get),
       ...createSyncSlice(set, get),
       ...createUISlice(set, get),
-      ...createTagAgentSlice(set, get),
       ...createOrganizerSlice(set, get),
 
       ...createCategoryActions(set, get, storageService),
@@ -344,6 +334,7 @@ export const useBookmarkStore = create<BookmarkStore>()(
         pageStates: state.pageStates,
         sidebarOpen: state.sidebarOpen,
         sidebarSearchQuery: state.sidebarSearchQuery,
+        organizerPanelWidth: state.organizerPanelWidth,
       })
     }
   ),

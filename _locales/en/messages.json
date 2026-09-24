@@ -265,6 +265,7 @@
   "organizeSuggest3": { "message": "Put uncategorized bookmarks into fitting categories" },
   "organizeToolCall": { "message": "Tool call" },
   "organizeProcessing": { "message": "AI is thinking..." },
+  "organizeStop": { "message": "Stop" },
   "organizePlaceholder": { "message": "e.g. Move all AI-related bookmarks into \"技术/AI\"..." },
   "organizeRoot": { "message": "root" },
 
@@ -297,6 +298,11 @@
   "organizeUsageDefault": { "message": "default limit" },
   "organizeCompacted": { "message": "Compacted" },
 
+  "organizeSessionsTitle": { "message": "Chat history" },
+  "organizeNewSession": { "message": "New chat" },
+  "organizeDeleteSession": { "message": "Delete chat" },
+  "organizeSessionsEmpty": { "message": "No chats yet" },
+  "organizeSessionTurns": { "message": "$1 turn(s)" },
 
   "ckptPageTitle": { "message": "Backups & Restore" },
   "ckptPageDescription": { "message": "A full checkpoint contains everything: bookmarks (including screenshots), tags, categories, settings, graveyard, AI queues and UI state. Snapshots live in a separate in-extension database and survive a full data wipe. Up to $1 snapshots are kept." },

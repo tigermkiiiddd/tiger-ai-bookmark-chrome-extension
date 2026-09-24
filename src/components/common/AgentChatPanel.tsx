@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Send, Loader2, Bot, User, Wrench, Trash2, Sparkles, Check, X, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { Send, Loader2, Bot, User, Wrench, Trash2, Sparkles, Check, X, AlertTriangle, ShieldCheck, History, Plus, Square } from 'lucide-react';
 import { useBookmarkStore } from '../../store';
-import type { OrganizerAction } from '../../store/slices/organizerSlice';
+import type { OrganizerAction, OrganizerSession } from '../../types/organizer';
+import { MarkdownContent } from './MarkdownContent';
 import { t } from '../../i18n';
 
 const ToolCallCard: React.FC<{ name: string }> = ({ name }) => (
@@ -68,20 +69,41 @@ const SUGGESTIONS = [
   { key: 'organizeSuggest3', placeholder: 'organizeSuggest3' },
 ];
 
-export const OrganizeAgentView: React.FC = () => {
-  const messages = useBookmarkStore(s => s.organizerMessages);
+function formatSessionTime(ts: number): string {
+  const d = new Date(ts);
+  const today = new Date();
+  const sameDay = d.toDateString() === today.toDateString();
+  return sameDay
+    ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString(undefined, { month: 'numeric', day: 'numeric' });
+}
+
+/**
+ * 智能整理 agent 共享聊天面板：主界面右侧侧边栏与标签工作台 "AI 助手" 页共用。
+ * 对话状态来自 organizerSlice 的会话列表（sessions）。
+ */
+export const AgentChatPanel: React.FC = () => {
+  const sessions = useBookmarkStore(s => s.organizerSessions);
+  const activeSessionId = useBookmarkStore(s => s.organizerActiveSessionId);
   const isProcessing = useBookmarkStore(s => s.isOrganizerProcessing);
   const error = useBookmarkStore(s => s.organizerError);
-  const usage = useBookmarkStore(s => s.organizerUsage);
-  const compactedAt = useBookmarkStore(s => s.organizerCompactedAt);
   const sendOrganizerMessage = useBookmarkStore(s => s.sendOrganizerMessage);
+  const stopOrganizerProcessing = useBookmarkStore(s => s.stopOrganizerProcessing);
   const clearOrganizerConversation = useBookmarkStore(s => s.clearOrganizerConversation);
-  const organizerActionLog = useBookmarkStore(s => s.organizerActionLog);
+  const newOrganizerSession = useBookmarkStore(s => s.newOrganizerSession);
+  const switchOrganizerSession = useBookmarkStore(s => s.switchOrganizerSession);
+  const deleteOrganizerSession = useBookmarkStore(s => s.deleteOrganizerSession);
   const confirmOrganizerAction = useBookmarkStore(s => s.confirmOrganizerAction);
   const rejectOrganizerAction = useBookmarkStore(s => s.rejectOrganizerAction);
   const clearOrganizerActionLog = useBookmarkStore(s => s.clearOrganizerActionLog);
 
+  const activeSession: OrganizerSession | undefined = sessions.find(s => s.id === activeSessionId);
+  const messages = activeSession?.messages ?? [];
+  const usage = activeSession?.usage ?? null;
+  const compactedAt = activeSession?.compactedAt ?? null;
+
   const [input, setInput] = useState('');
+  const [showSessions, setShowSessions] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -105,8 +127,11 @@ export const OrganizeAgentView: React.FC = () => {
   }, [handleSend]);
 
   const hasMessages = messages.length > 0;
-  const pendingActions = organizerActionLog.filter(a => a.status === 'executed');
+  const pendingActions = (activeSession?.actionLog ?? []).filter(a => a.status === 'executed');
   const hasActions = pendingActions.length > 0;
+  const sortedSessions = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const sessionTitle = (s: OrganizerSession) => s.title || t('organizeNewSession');
 
   return (
     <div className="flex flex-col h-full w-full">
@@ -121,16 +146,88 @@ export const OrganizeAgentView: React.FC = () => {
             <p className="text-xs text-gray-500 dark:text-gray-400">{t('organizeSubtitle')}</p>
           </div>
         </div>
-        {hasMessages && (
+        <div className="flex items-center gap-0.5">
           <button
-            onClick={clearOrganizerConversation}
-            className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors"
-            title={t('organizeClearConversation')}
+            onClick={() => newOrganizerSession()}
+            disabled={isProcessing}
+            className="p-1.5 text-gray-400 hover:text-purple-600 hover:bg-purple-50 dark:hover:bg-purple-900/20 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            title={t('organizeNewSession')}
           >
-            <Trash2 className="w-4 h-4" />
+            <Plus className="w-4 h-4" />
           </button>
-        )}
+          <button
+            onClick={() => setShowSessions(v => !v)}
+            className={`p-1.5 rounded-lg transition-colors ${
+              showSessions
+                ? 'text-purple-600 bg-purple-50 dark:bg-purple-900/20'
+                : 'text-gray-400 hover:text-purple-600 hover:bg-purple-50 dark:hover:bg-purple-900/20'
+            }`}
+            title={t('organizeSessionsTitle')}
+          >
+            <History className="w-4 h-4" />
+          </button>
+          {hasMessages && (
+            <button
+              onClick={clearOrganizerConversation}
+              className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors"
+              title={t('organizeClearConversation')}
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* 会话列表 */}
+      {showSessions && (
+        <div className="border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/60 max-h-[240px] overflow-y-auto">
+          {sortedSessions.length === 0 ? (
+            <p className="px-4 py-4 text-xs text-gray-400 text-center">{t('organizeSessionsEmpty')}</p>
+          ) : (
+            sortedSessions.map((s) => {
+              const isActive = s.id === activeSessionId;
+              return (
+                <div
+                  key={s.id}
+                  className={`group flex items-center gap-2 px-4 py-2.5 cursor-pointer border-b border-gray-100 dark:border-gray-800 last:border-b-0 transition-colors ${
+                    isActive
+                      ? 'bg-purple-50 dark:bg-purple-900/20'
+                      : 'hover:bg-gray-100 dark:hover:bg-gray-800'
+                  }`}
+                  onClick={() => {
+                    if (!isProcessing && !isActive) switchOrganizerSession(s.id);
+                    setShowSessions(false);
+                  }}
+                >
+                  <div className="flex-1 min-w-0">
+                    <p className={`text-xs truncate ${
+                      isActive
+                        ? 'font-semibold text-purple-700 dark:text-purple-300'
+                        : 'text-gray-700 dark:text-gray-300'
+                    }`}>
+                      {sessionTitle(s)}
+                    </p>
+                    <p className="text-[10px] text-gray-400 mt-0.5">
+                      {formatSessionTime(s.updatedAt)} · {t('organizeSessionTurns', [String(s.messages.filter(m => m.role === 'user').length)])}
+                    </p>
+                  </div>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      deleteOrganizerSession(s.id);
+                    }}
+                    disabled={isProcessing && s.id === activeSessionId}
+                    className="p-1 text-gray-300 hover:text-red-500 dark:text-gray-600 dark:hover:text-red-400 rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                    title={t('organizeDeleteSession')}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
 
       {/* 上下文用量进度（上游真实 usage.prompt_tokens） */}
       {usage && (
@@ -279,14 +376,14 @@ export const OrganizeAgentView: React.FC = () => {
               )}
 
               {msg.content && (
-                <div className={`px-3.5 py-2.5 rounded-2xl text-sm whitespace-pre-wrap ${
+                <div className={`px-3.5 py-2.5 rounded-2xl text-sm ${msg.role === 'assistant' ? '' : 'whitespace-pre-wrap'} ${
                   msg.role === 'user'
                     ? 'bg-blue-600 text-white rounded-br-md'
                     : msg.role === 'tool'
                     ? 'bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 rounded-bl-md'
                     : 'bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-200 rounded-bl-md shadow-sm'
                 }`}>
-                  {msg.content}
+                  {msg.role === 'assistant' ? <MarkdownContent content={msg.content} /> : msg.content}
                 </div>
               )}
             </div>
@@ -299,8 +396,16 @@ export const OrganizeAgentView: React.FC = () => {
             <div className="shrink-0 w-7 h-7 rounded-full bg-purple-100 dark:bg-purple-900/40 flex items-center justify-center">
               <Bot className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
             </div>
-            <div className="px-3.5 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl rounded-bl-md shadow-sm">
+            <div className="px-3.5 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl rounded-bl-md shadow-sm flex items-center gap-2.5">
               <Loader2 className="w-4 h-4 animate-spin text-purple-500" />
+              <button
+                onClick={stopOrganizerProcessing}
+                className="flex items-center gap-1 px-2 py-1 text-xs text-gray-500 dark:text-gray-400 hover:text-red-500 dark:hover:text-red-400 border border-gray-200 dark:border-gray-700 rounded-lg hover:border-red-300 dark:hover:border-red-700 transition-colors"
+                title={t('organizeStop')}
+              >
+                <Square className="w-3 h-3 fill-current" />
+                {t('organizeStop')}
+              </button>
             </div>
           </div>
         )}
@@ -328,13 +433,23 @@ export const OrganizeAgentView: React.FC = () => {
             rows={1}
             className="flex-1 px-3 py-2.5 text-sm bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-400 text-gray-900 dark:text-gray-100 resize-none min-h-[40px] max-h-[120px] disabled:opacity-50"
           />
-          <button
-            onClick={handleSend}
-            disabled={isProcessing || !input.trim()}
-            className="p-2.5 bg-purple-600 hover:bg-purple-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl transition-colors shrink-0"
-          >
-            <Send className="w-4 h-4" />
-          </button>
+          {isProcessing ? (
+            <button
+              onClick={stopOrganizerProcessing}
+              className="p-2.5 bg-red-500 hover:bg-red-600 text-white rounded-xl transition-colors shrink-0"
+              title={t('organizeStop')}
+            >
+              <Square className="w-4 h-4 fill-current" />
+            </button>
+          ) : (
+            <button
+              onClick={handleSend}
+              disabled={!input.trim()}
+              className="p-2.5 bg-purple-600 hover:bg-purple-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl transition-colors shrink-0"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
     </div>

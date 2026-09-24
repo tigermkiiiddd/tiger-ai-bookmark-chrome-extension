@@ -307,3 +307,133 @@ body {
 .skeleton-card {
   @apply skeleton h-48 rounded-lg;
 }
+
+/* ─── 聊天面板 Markdown 渲染（.md-body，暗色跟随 CSS 变量） ─── */
+.md-body {
+  color: var(--text-color);
+  font-size: 0.875rem;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.md-body > *:first-child { margin-top: 0; }
+.md-body > *:last-child { margin-bottom: 0; }
+
+.md-body p { margin: 0.5em 0; }
+
+.md-body h1, .md-body h2, .md-body h3, .md-body h4, .md-body h5, .md-body h6 {
+  font-weight: 700;
+  line-height: 1.35;
+  margin: 1em 0 0.4em;
+}
+.md-body h1 { font-size: 1.15em; }
+.md-body h2 { font-size: 1.1em; }
+.md-body h3 { font-size: 1.05em; }
+.md-body h4, .md-body h5, .md-body h6 { font-size: 1em; }
+
+.md-body strong { font-weight: 700; }
+.md-body del { opacity: 0.7; }
+
+.md-body ul, .md-body ol {
+  margin: 0.5em 0;
+  padding-left: 1.4em;
+}
+.md-body ul { list-style: disc; }
+.md-body ol { list-style: decimal; }
+.md-body li { margin: 0.2em 0; }
+.md-body li > ul, .md-body li > ol { margin: 0.2em 0; }
+.md-body li.task-list-item { list-style: none; margin-left: -1.2em; }
+.md-body li.task-list-item input { margin-right: 0.4em; vertical-align: middle; }
+
+.md-body code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  background: var(--secondary-color);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+}
+
+.md-body pre {
+  background: var(--secondary-color);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 0.7em 0.9em;
+  overflow-x: auto;
+  margin: 0.6em 0;
+}
+.md-body pre code {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 0.85em;
+}
+
+.md-body table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0.6em 0;
+  font-size: 0.85em;
+  max-width: 100%;
+}
+.md-body th, .md-body td {
+  border: 1px solid var(--border-color);
+  padding: 0.35em 0.65em;
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+}
+.md-body td { white-space: normal; min-width: 4em; }
+.md-body thead th {
+  background: var(--secondary-color);
+  font-weight: 700;
+}
+
+.md-body blockquote {
+  border-left: 3px solid var(--border-color);
+  color: var(--text-secondary-color);
+  padding-left: 0.8em;
+  margin: 0.6em 0;
+}
+
+.md-body a {
+  color: var(--primary-color);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md-body hr {
+  border: none;
+  border-top: 1px solid var(--border-color);
+  margin: 0.8em 0;
+}
+
+/* ─── 智能整理侧边栏拖拽调宽手柄 ─── */
+.organizer-resize-handle {
+  position: absolute;
+  left: -2px;
+  top: 0;
+  bottom: 0;
+  width: 5px;
+  z-index: 20;
+  cursor: col-resize;
+}
+.organizer-resize-handle::after {
+  content: '';
+  position: absolute;
+  left: 1.5px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background-color 0.15s ease;
+}
+.organizer-resize-handle:hover::after,
+.organizer-resize-handle.is-resizing::after {
+  background: var(--primary-color);
+}
+body.organizer-resizing {
+  cursor: col-resize;
+  user-select: none;
+}

@@ -265,6 +265,7 @@
   "organizeSuggest3": { "message": "把没分类的书签归到合适的分类里" },
   "organizeToolCall": { "message": "调用工具" },
   "organizeProcessing": { "message": "AI 正在思考..." },
+  "organizeStop": { "message": "停止" },
   "organizePlaceholder": { "message": "输入指令，如：把所有 AI 相关的书签移到 技术/AI..." },
   "organizeRoot": { "message": "根级" },
 
@@ -297,6 +298,11 @@
   "organizeUsageDefault": { "message": "默认上限" },
   "organizeCompacted": { "message": "已压缩" },
 
+  "organizeSessionsTitle": { "message": "会话记录" },
+  "organizeNewSession": { "message": "新会话" },
+  "organizeDeleteSession": { "message": "删除会话" },
+  "organizeSessionsEmpty": { "message": "暂无历史会话" },
+  "organizeSessionTurns": { "message": "$1 轮对话" },
 
   "ckptPageTitle": { "message": "备份与恢复" },
   "ckptPageDescription": { "message": "全量检查点包含书签（含截图）、标签、分类、设置、回收站、AI 队列与界面状态等全部数据。快照保存在扩展内独立数据库中，清空主库后仍可恢复，最多保留 $1 份。" },
