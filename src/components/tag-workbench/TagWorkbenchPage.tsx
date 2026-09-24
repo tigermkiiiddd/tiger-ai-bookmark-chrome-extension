@@ -7,10 +7,11 @@ import { buildTagPathByIdMap } from '../../utils/tagPath';
 import type { TagTreeNode } from '../../types';
 import { TagWorkbenchToolbar } from './TagWorkbenchToolbar';
 import { TagTreeView } from './TagTreeView';
+import { TagCloudView } from './TagCloudView';
 import { AICategorySuggestionsView } from './AICategorySuggestionsView';
 import { TagDetailPanel } from './TagDetailPanel';
 
-type ViewTab = 'tree' | 'ai-categories';
+type ViewTab = 'tree' | 'ai-categories' | 'cloud';
 
 const TagWorkbenchPage: React.FC = () => {
   usePageState();
@@ -95,6 +96,19 @@ const TagWorkbenchPage: React.FC = () => {
               <TagTreeView
                 tags={tags}
                 tagTree={tagTree}
+                tagCounts={tagCounts}
+                tagPathMap={tagPathMap}
+                searchQuery={deferredSearchQuery}
+                selectedTagId={selectedTagId}
+                onTagSelect={handleTagSelect}
+              />
+            </div>
+          )}
+
+          {activeView === 'cloud' && (
+            <div className="h-full">
+              <TagCloudView
+                tags={tags}
                 tagCounts={tagCounts}
                 tagPathMap={tagPathMap}
                 searchQuery={deferredSearchQuery}

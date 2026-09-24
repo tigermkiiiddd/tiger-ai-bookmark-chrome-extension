@@ -6,6 +6,10 @@ import {
   ORGANIZER_PANEL_DEFAULT_WIDTH,
   clampOrganizerPanelWidth,
 } from '../store/slices/organizerSlice';
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  clampSidebarWidth,
+} from '../store/index';
 import Sidebar from './sidebar';
 import Header from './Header';
 import { AgentChatPanel } from './common/AgentChatPanel';
@@ -19,10 +23,31 @@ const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const updateSettings = useBookmarkStore(s => s.updateSettings);
   const sidebarOpen = useBookmarkStore(s => s.sidebarOpen);
   const setSidebarOpen = useBookmarkStore(s => s.setSidebarOpen);
+  const sidebarWidth = useBookmarkStore(s => s.sidebarWidth);
+  const setSidebarWidth = useBookmarkStore(s => s.setSidebarWidth);
   const organizerPanelOpen = useBookmarkStore(s => s.organizerPanelOpen);
   const organizerPanelWidth = useBookmarkStore(s => s.organizerPanelWidth);
   const setOrganizerPanelWidth = useBookmarkStore(s => s.setOrganizerPanelWidth);
   const [isResizingPanel, setIsResizingPanel] = useState(false);
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+
+  // 拖拽右缘手柄调整左侧筛选边栏宽度；双击恢复默认
+  const startSidebarResize = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsResizingSidebar(true);
+    document.body.classList.add('sidebar-resizing');
+    const onMove = (ev: MouseEvent) => {
+      setSidebarWidth(ev.clientX);
+    };
+    const onUp = () => {
+      setIsResizingSidebar(false);
+      document.body.classList.remove('sidebar-resizing');
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }, [setSidebarWidth]);
 
   // 拖拽左缘手柄调整侧边栏宽度；双击恢复默认
   const startPanelResize = useCallback((e: React.MouseEvent) => {
@@ -149,13 +174,24 @@ const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 
   return (
     <div className="flex h-screen bg-gray-50 dark:bg-gray-900">
-      {/* Sidebar */}
+      {/* Sidebar（左侧筛选边栏，宽度可拖拽调整） */}
       <aside
+        style={sidebarOpen ? { width: clampSidebarWidth(sidebarWidth) } : undefined}
         className={`${
-          sidebarOpen ? 'w-96' : 'w-0'
-        } flex-shrink-0 bg-white dark:bg-gray-800 border-r border-gray-200 dark:border-gray-700 transition-all duration-300 overflow-hidden`}
+          sidebarOpen ? '' : 'w-0'
+        } relative flex-shrink-0 bg-white dark:bg-gray-800 border-r border-gray-200 dark:border-gray-700 overflow-hidden ${
+          isResizingSidebar ? '' : 'transition-all duration-300'
+        }`}
       >
         <Sidebar onClose={() => setSidebarOpen(false)} />
+        {sidebarOpen && (
+          <div
+            className={`sidebar-resize-handle ${isResizingSidebar ? 'is-resizing' : ''}`}
+            onMouseDown={startSidebarResize}
+            onDoubleClick={() => setSidebarWidth(SIDEBAR_DEFAULT_WIDTH)}
+            title="拖拽调整宽度，双击恢复默认"
+          />
+        )}
       </aside>
 
       {/* Main Content */}

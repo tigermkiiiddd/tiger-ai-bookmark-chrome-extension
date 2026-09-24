@@ -24,6 +24,16 @@ export interface PreviousPageInfo {
   state: PageStateSnapshot;
 }
 
+/** 左侧筛选边栏宽度允许范围与默认值（px） */
+export const SIDEBAR_MIN_WIDTH = 280;
+export const SIDEBAR_MAX_WIDTH = 640;
+export const SIDEBAR_DEFAULT_WIDTH = 384;
+
+export function clampSidebarWidth(width: number): number {
+  const max = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, window.innerWidth - 400));
+  return Math.min(Math.max(Math.round(width), SIDEBAR_MIN_WIDTH), max);
+}
+
 interface BookmarkStore {
   bookmarks: Bookmark[];
   filteredBookmarks: Bookmark[];
@@ -117,11 +127,13 @@ interface BookmarkStore {
   pageStates: Record<string, PageStateSnapshot>;
   previousPage: PreviousPageInfo | null;
   sidebarOpen: boolean;
+  sidebarWidth: number;
   sidebarSearchQuery: string;
 
   savePageState: (path: string, state: Partial<PageStateSnapshot>) => void;
   restorePageState: (path: string) => PageStateSnapshot | undefined;
   setSidebarOpen: (open: boolean) => void;
+  setSidebarWidth: (width: number) => void;
   setSidebarSearchQuery: (query: string) => void;
   recordPageNavigation: (fromPath: string, toPath: string) => void;
 
@@ -279,6 +291,7 @@ export const useBookmarkStore = create<BookmarkStore>()(
       pageStates: {},
       previousPage: null,
       sidebarOpen: true,
+      sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
       sidebarSearchQuery: '',
 
       savePageState: (path: string, state: Partial<PageStateSnapshot>) => {
@@ -297,6 +310,7 @@ export const useBookmarkStore = create<BookmarkStore>()(
       },
 
       setSidebarOpen: (open: boolean) => set({ sidebarOpen: open }),
+      setSidebarWidth: (width: number) => set({ sidebarWidth: clampSidebarWidth(width) }),
       setSidebarSearchQuery: (query: string) => set({ sidebarSearchQuery: query }),
 
       recordPageNavigation: (fromPath: string) => {
@@ -333,6 +347,7 @@ export const useBookmarkStore = create<BookmarkStore>()(
         expandedCategories: state.expandedCategories,
         pageStates: state.pageStates,
         sidebarOpen: state.sidebarOpen,
+        sidebarWidth: state.sidebarWidth,
         sidebarSearchQuery: state.sidebarSearchQuery,
         organizerPanelWidth: state.organizerPanelWidth,
       })

@@ -1,7 +1,7 @@
 import React from 'react';
-import { ArrowLeft, Search, TreePine, FolderOpen, Hash, CheckCircle2 } from 'lucide-react';
+import { ArrowLeft, Search, TreePine, FolderOpen, Orbit, Hash, CheckCircle2 } from 'lucide-react';
 
-type ViewTab = 'tree' | 'ai-categories';
+type ViewTab = 'tree' | 'ai-categories' | 'cloud';
 
 interface TagWorkbenchToolbarProps {
   stats: { total: number; used: number; unused: number };
@@ -14,6 +14,7 @@ interface TagWorkbenchToolbarProps {
 
 const tabs: { key: ViewTab; label: string; icon: React.ReactNode }[] = [
   { key: 'tree', label: '标签树', icon: <TreePine className="w-4 h-4" /> },
+  { key: 'cloud', label: '标签星云', icon: <Orbit className="w-4 h-4" /> },
   { key: 'ai-categories', label: 'AI分类', icon: <FolderOpen className="w-4 h-4" /> },
 ];
 

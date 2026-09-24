@@ -1,14 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { useBookmarkStore } from '../../store';
 import { tagService } from '../../services/tagService';
 import { buildTagPathByIdMap } from '../../utils/tagPath';
 import type { Tag, TagTreeNode } from '../../types';
 import { TagWorkbenchToolbar } from './TagWorkbenchToolbar';
 import { TagTreeView } from './TagTreeView';
+import { TagCloudView } from './TagCloudView';
 import { AICategorySuggestionsView } from './AICategorySuggestionsView';
 import { TagDetailPanel } from './TagDetailPanel';
 
-type ViewTab = 'tree' | 'ai-categories';
+type ViewTab = 'tree' | 'ai-categories' | 'cloud';
 
 interface TagWorkbenchModalProps {
   onClose: () => void;
@@ -21,6 +22,7 @@ export const TagWorkbenchModal: React.FC<TagWorkbenchModalProps> = ({ onClose })
   const [activeView, setActiveView] = useState<ViewTab>('tree');
   const [selectedTagId, setSelectedTagId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [tagTree, setTagTree] = useState<TagTreeNode[]>([]);
 
   // 加载标签树
@@ -106,7 +108,19 @@ export const TagWorkbenchModal: React.FC<TagWorkbenchModalProps> = ({ onClose })
                   tagTree={tagTree}
                   tagCounts={tagCounts}
                   tagPathMap={tagPathMap}
-                  searchQuery={searchQuery}
+                  searchQuery={deferredSearchQuery}
+                  selectedTagId={selectedTagId}
+                  onTagSelect={handleTagSelect}
+                />
+              </div>
+            )}
+            {activeView === 'cloud' && (
+              <div className="h-full">
+                <TagCloudView
+                  tags={tags}
+                  tagCounts={tagCounts}
+                  tagPathMap={tagPathMap}
+                  searchQuery={deferredSearchQuery}
                   selectedTagId={selectedTagId}
                   onTagSelect={handleTagSelect}
                 />
