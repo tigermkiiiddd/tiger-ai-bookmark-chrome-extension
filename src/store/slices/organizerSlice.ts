@@ -1011,20 +1011,26 @@ async function runOrganizerLoop(
       try {
         response = await doChatCall();
       } catch (err) {
-        if (isAbortError(err)) break; // 停止请求发生在 LLM 调用中：安静退出
+        if (isAbortError(err)) { stopReason = 'aborted'; break; } // 停止请求发生在 LLM 调用中：安静退出
         throw err;
       }
-      if (signal.aborted) break; // LLM 调用期间被停止：丢弃本轮响应
+      if (signal.aborted) { stopReason = 'aborted'; break; } // LLM 调用期间被停止：丢弃本轮响应
 
       if (typeof response.usage?.prompt_tokens === 'number') {
         lastPromptTokens = response.usage.prompt_tokens;
         patchSession({ usage: { promptTokens: lastPromptTokens, maxContext, fromSettings } });
       }
 
+      const rawContent = response.content || '';
+      // 思考型模型可能把输出预算耗在推理上：正文为空且无工具调用时循环直接结束，
+      // 面板上表现为"无声停止"，这里给一条可见占位说明原因
+      const emptyReply = rawContent.trim() === '' && response.toolCalls.length === 0;
       const assistantMsg: AgentMessage = {
         id: `assistant_${Date.now()}_${i}`,
         role: 'assistant',
-        content: response.content || '',
+        content: emptyReply
+          ? `（模型本轮未返回正文${response.reasoningContent ? '，仅有思考内容' : ''}，循环结束。可回复"继续"重试。）`
+          : rawContent,
         toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
         reasoningContent: response.reasoningContent,
         timestamp: Date.now(),
@@ -1032,7 +1038,10 @@ async function runOrganizerLoop(
       currentMessages = [...currentMessages, assistantMsg];
       patchSession({ messages: currentMessages });
 
-      if (response.toolCalls.length === 0) break;
+      if (response.toolCalls.length === 0) {
+        finalContent = rawContent;
+        break;
+      }
 
       const toolResults: { toolCallId: string; name: string; result: string }[] = [];
       for (const tc of response.toolCalls) {
@@ -1047,7 +1056,14 @@ async function runOrganizerLoop(
         } catch {
           /* 参数解析失败 → 空参数，执行器会给出明确提示 */
         }
-        const raw = await executeOrganizerTool(tc.function.name, parsedArgs, storeGet, onAction, storeSet);
+        let raw: string;
+        try {
+          raw = await executeOrganizerTool(tc.function.name, parsedArgs, storeGet, onAction, storeSet);
+        } catch (toolErr) {
+          // 单个工具异常不终止整个循环：错误作为工具结果返回，由模型向用户说明或自行调整
+          console.error(`[Organizer] 工具 ${tc.function.name} 执行失败:`, toolErr);
+          raw = `[工具执行失败] ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`;
+        }
         toolResults.push({ toolCallId: tc.id, name: tc.function.name, result: capResult(raw, CAP_HINTS[tc.function.name]) });
       }
 
@@ -1068,10 +1084,43 @@ async function runOrganizerLoop(
         ...toolResults.map((r): ChatMessage => ({ role: 'tool', content: r.result, tool_call_id: r.toolCallId, name: r.name }))
       );
 
-      if (signal.aborted) break; // 用户停止：结束本轮循环
+      if (signal.aborted) { stopReason = 'aborted'; break; } // 用户停止：结束本轮循环
     }
+    if (stopReason === 'completed' && iterations >= MAX_ITERATIONS) stopReason = 'max_iterations';
   } catch (err) {
-    if (!isAbortError(err)) throw err; // 停止发生在压缩/LLM 调用中：安静退出
+    if (!isAbortError(err)) {
+      console.error(`[Organizer] 第 ${iterations} 轮循环异常终止:`, err);
+      throw err; // 上抛 → organizerError 在面板展示
+    }
+    stopReason = 'aborted'; // 停止发生在压缩/LLM 调用中：安静退出
+  }
+
+  // ─── 结束原因日志（扩展页 Console 过滤 "Organizer" 即可定位每轮停止原因） ───
+  if (stopReason === 'completed') {
+    const trimmed = finalContent.trim();
+    const preview = trimmed.replace(/\s+/g, ' ').slice(0, 100);
+    console.info(
+      `[Organizer] 循环正常结束：模型未再调用工具，共 ${iterations} 轮。` +
+        (preview ? `最终回复: "${preview}${trimmed.length > 100 ? '…' : ''}"` : '最终回复为空（见消息区占位说明）')
+    );
+  } else if (stopReason === 'max_iterations') {
+    console.warn(`[Organizer] 达到单次循环上限 ${MAX_ITERATIONS} 轮，自动停止`);
+  } else {
+    console.info(`[Organizer] 循环被手动停止，已执行 ${iterations} 轮`);
+  }
+
+  // 达到轮数上限此前完全静默，这里补一条可见记录
+  if (stopReason === 'max_iterations') {
+    currentMessages = [
+      ...currentMessages,
+      {
+        id: `maxiter_${Date.now()}`,
+        role: 'assistant',
+        content: `（已连续执行 ${MAX_ITERATIONS} 轮，达到单次循环上限，自动停止。发送"继续"可接着处理剩余部分。）`,
+        timestamp: Date.now(),
+      },
+    ];
+    patchSession({ messages: currentMessages });
   }
 
   // 停止后留一条可见记录（纯文本 assistant 消息，不携带 tool_calls，序列仍合法）
@@ -1207,7 +1256,7 @@ export function createOrganizerSlice(
           abort.signal
         );
       } catch (error) {
-        console.error('智能整理对话失败:', error);
+        console.error('[Organizer] 智能整理对话失败:', error);
         set({ organizerError: error instanceof Error ? error.message : '对话失败' });
       } finally {
         activeOrganizerAbort = null;
