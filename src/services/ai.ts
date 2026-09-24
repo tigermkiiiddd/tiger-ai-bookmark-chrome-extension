@@ -33,12 +33,16 @@ interface StructuredOutputConfig {
 const DEFAULT_BASE_URL = 'https://api.openai.com';
 const DEFAULT_MODEL = 'gpt-4o-mini';
 /**
- * 本地端点思考型模型的思考档位：中。
- * Qwen3.8 等 chat template 以档位控制思考（xhigh 默认 / medium / low），
- * 通过 chat_template_kwargs.reasoning_effort 传入，模板据此注入对应推理指令；
- * 不支持该变量的模板会忽略，无副作用。
+ * 思考型模型默认思考档位：中（本地与云端 API 一致）。
+ * 本地：Qwen3.8 等 chat template 以档位控制思考（xhigh 默认 / medium / low），
+ *   通过 chat_template_kwargs.reasoning_effort 传入，模板据此注入对应推理指令，
+ *   不支持该变量的模板会忽略，无副作用。
+ * 云端：以 OpenAI 兼容的顶层 reasoning_effort 传入，不识别的网关同样会忽略。
  */
-const LOCAL_REASONING_EFFORT = 'medium';
+const DEFAULT_REASONING_EFFORT = 'medium';
+
+/** chatWithTools 默认输出上限（token）：给思考型模型留足「思考 + 正文」的空间 */
+const DEFAULT_MAX_OUTPUT_TOKENS = 19200;
 
 /** 判断 baseUrl 是否指向本机，本机思考型模型需限制思考档位 */
 function isLocalBaseUrl(baseUrl: string): boolean {
@@ -442,7 +446,7 @@ export class AIService {
 
     // 本地思考型模型（Qwen3.8 等）：思考档位设为「中」，模板不识别时会被忽略，无副作用
     if (isLocalBaseUrl(this.config!.baseUrl)) {
-      body.chat_template_kwargs = { reasoning_effort: LOCAL_REASONING_EFFORT };
+      body.chat_template_kwargs = { reasoning_effort: DEFAULT_REASONING_EFFORT };
     }
 
     const structured = opts?.structuredOutput;
@@ -1108,12 +1112,14 @@ export class AIChatService {
       model: this.config.model,
       messages: bodyMessages,
       temperature: opts?.temperature ?? 0.3,
-      max_tokens: opts?.maxTokens ?? 4096,
+      max_tokens: opts?.maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      // 云端 API 默认思考档位「中」：OpenAI 兼容字段，不识别的网关会忽略，无副作用
+      reasoning_effort: DEFAULT_REASONING_EFFORT,
     };
 
-    // 本地思考型模型（Qwen3.8 等）：思考档位设为「中」，模板不识别时会被忽略，无副作用
+    // 本地思考型模型（Qwen3.8 等）：模板按 chat_template_kwargs 控制思考档位
     if (isLocalBaseUrl(this.config.baseUrl)) {
-      body.chat_template_kwargs = { reasoning_effort: LOCAL_REASONING_EFFORT };
+      body.chat_template_kwargs = { reasoning_effort: DEFAULT_REASONING_EFFORT };
     }
 
     if (tools.length > 0) {
@@ -1240,7 +1246,7 @@ export async function testAIConnection(
         max_tokens: 64,
         temperature: 0,
         // 本地思考型模型（Qwen3.8 等）：与真实调用一致，带上思考档位
-        ...(isLocalBaseUrl(baseUrl) ? { chat_template_kwargs: { reasoning_effort: LOCAL_REASONING_EFFORT } } : {}),
+        ...(isLocalBaseUrl(baseUrl) ? { chat_template_kwargs: { reasoning_effort: DEFAULT_REASONING_EFFORT } } : {}),
       }),
       signal: controller.signal,
     });
