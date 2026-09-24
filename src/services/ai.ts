@@ -1,6 +1,6 @@
 /**
  * @file 统一 AI 服务 — OpenAI Chat Completions 兼容格式
- * 合并原有4个Gemini实现，支持任意OpenAI兼容端点
+ * 支持任意 OpenAI 兼容端点
  */
 import type { AIAnalysisResult, Settings, PageAnalysis, CategoryArchiveContext, Tag } from '../types/index.js';
 import { formatCategoryTreeForAI, formatTaxonomyRulesForAI, normalizeCategoryPath } from '../utils/categoryTreeBuilder.js';
@@ -32,6 +32,34 @@ interface StructuredOutputConfig {
 
 const DEFAULT_BASE_URL = 'https://api.openai.com';
 const DEFAULT_MODEL = 'gpt-4o-mini';
+/**
+ * 本地端点思考型模型的思考档位：中。
+ * Qwen3.8 等 chat template 以档位控制思考（xhigh 默认 / medium / low），
+ * 通过 chat_template_kwargs.reasoning_effort 传入，模板据此注入对应推理指令；
+ * 不支持该变量的模板会忽略，无副作用。
+ */
+const LOCAL_REASONING_EFFORT = 'medium';
+
+/** 判断 baseUrl 是否指向本机，本机思考型模型需限制思考档位 */
+function isLocalBaseUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.endsWith('.localhost')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** 服务不可达（未启动/模型加载中/协议错误）时的明确报错 */
+function unreachableMessage(baseUrl: string): string {
+  return `无法连接 AI 服务器${baseUrl ? `（${baseUrl}）` : ''}：请确认服务已启动、模型已加载完成，本地服务需使用 http://（不支持 https）`;
+}
 const PERSONA_TARGET_LENGTH = 30;
 const CATEGORY_REASON_TARGET_LENGTH = 40;
 
@@ -261,7 +289,8 @@ export class AIService {
 
     const defaultMaxRetries = 3;
     const baseDelay = 1000;
-    const timeout = 30000;
+    // 本地端点不设超时：能建立连接就说明服务在运行，响应慢只是模型在推理；云端保持 30 秒
+    const timeout = isLocalBaseUrl(this.config.baseUrl) ? 0 : 30000;
     const modes = this.getModes(opts?.structuredOutput);
     let lastError: Error | null = null;
 
@@ -279,7 +308,7 @@ export class AIService {
       const maxRetries = defaultMaxRetries;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeout);
+      const timer = timeout > 0 ? setTimeout(() => controller.abort(), timeout) : undefined;
 
       try {
         console.log(`🚀 调用 AI API [mode=${mode}] (尝试 ${attempt + 1}/${maxRetries + 1})`);
@@ -333,7 +362,6 @@ export class AIService {
 
         const msg = (error as Error).message || '';
         lastError = error as Error;
-        const isNetwork = msg.includes('Failed to fetch') || msg.includes('NetworkError') || (error as Error).name === 'AbortError';
 
         console.warn(`❌ AI API [mode=${mode}] 异常: ${msg}`);
 
@@ -345,11 +373,19 @@ export class AIService {
           break;
         }
 
-        if (isNetwork && attempt < maxRetries) {
-          const delay = baseDelay * Math.pow(2, attempt);
-          console.log(`⏳ 网络错误，${delay}ms后重试...`);
-          await new Promise(r => setTimeout(r, delay));
-          continue;
+        // 服务不可达（未启动/模型加载中/协议错误）时退避重试无意义，最多重试 1 次即快速失败
+        if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
+          if (attempt < 1) {
+            console.log('⏳ 无法连接服务器，1000ms后重试 1 次...');
+            await new Promise(r => setTimeout(r, 1000));
+            continue;
+          }
+          throw new Error(unreachableMessage(this.config!.baseUrl));
+        }
+
+        // 请求超时（仅云端有超时）：重试只会让排队更久，直接失败并说明原因
+        if (timeout > 0 && (error as Error).name === 'AbortError') {
+          throw new Error(`请求超时（${timeout / 1000}秒）：请稍后在设置页用「测试聊天」重试`);
         }
 
         if (this.isNonRetryableErrorMessage(msg)) {
@@ -403,6 +439,11 @@ export class AIService {
       temperature: opts?.temperature ?? 0.5,
       max_tokens: opts?.maxTokens ?? 8192,
     };
+
+    // 本地思考型模型（Qwen3.8 等）：思考档位设为「中」，模板不识别时会被忽略，无副作用
+    if (isLocalBaseUrl(this.config!.baseUrl)) {
+      body.chat_template_kwargs = { reasoning_effort: LOCAL_REASONING_EFFORT };
+    }
 
     const structured = opts?.structuredOutput;
     if (structured && this.shouldDisableDeepSeekThinkingForStructuredOutput()) {
@@ -460,13 +501,19 @@ export class AIService {
     }
 
     const text = message?.content;
-    if (typeof text === 'string') return text;
+    let content = '';
+    if (typeof text === 'string') content = text;
     if (Array.isArray(text)) {
-      return text
+      content = text
         .map(part => typeof part?.text === 'string' ? part.text : '')
         .join('')
         .trim();
     }
+    if (content.trim()) return content;
+
+    // 思考型模型可能把生成预算耗在推理上导致正文为空，退回推理文本参与 JSON 解析
+    const reasoning = message?.reasoning_content;
+    if (typeof reasoning === 'string' && reasoning.trim()) return reasoning;
     return '';
   }
 
@@ -982,11 +1029,19 @@ export interface ToolDefinition {
   };
 }
 
+export interface AIUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+}
+
 export interface ChatCompletionMessage {
   content: string | null;
   toolCalls: ToolCall[];
   /** DeepSeek thinking 模式的 reasoning_content */
   reasoningContent?: string;
+  /** 上游返回的真实 token 占用（用于上下文压缩判断） */
+  usage?: AIUsage;
 }
 
 export class AIChatService {
@@ -1025,7 +1080,8 @@ export class AIChatService {
 
     const defaultMaxRetries = 2;
     const baseDelay = 1000;
-    const timeout = 60000;
+    // 本地端点不设超时：能建立连接就说明服务在运行；云端保持 60 秒
+    const timeout = isLocalBaseUrl(this.config.baseUrl) ? 0 : 60000;
 
     const bodyMessages = messages.map(m => {
       const base: Record<string, unknown> = { role: m.role, content: m.content };
@@ -1055,13 +1111,18 @@ export class AIChatService {
       max_tokens: opts?.maxTokens ?? 4096,
     };
 
+    // 本地思考型模型（Qwen3.8 等）：思考档位设为「中」，模板不识别时会被忽略，无副作用
+    if (isLocalBaseUrl(this.config.baseUrl)) {
+      body.chat_template_kwargs = { reasoning_effort: LOCAL_REASONING_EFFORT };
+    }
+
     if (tools.length > 0) {
       body.tools = tools;
     }
 
     for (let attempt = 0; attempt <= defaultMaxRetries; attempt++) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeout);
+      const timer = timeout > 0 ? setTimeout(() => controller.abort(), timeout) : undefined;
 
       try {
         const url = `${this.config.baseUrl}/v1/chat/completions`;
@@ -1107,17 +1168,24 @@ export class AIChatService {
           },
         }));
 
-        return { content, toolCalls, reasoningContent };
+        return { content, toolCalls, reasoningContent, usage: data.usage };
       } catch (error) {
         clearTimeout(timer);
         const msg = (error as Error).message || '';
-        const isNetwork = msg.includes('Failed to fetch') || msg.includes('NetworkError') || (error as Error).name === 'AbortError';
 
-        if (isNetwork && attempt < defaultMaxRetries) {
-          const delay = baseDelay * Math.pow(2, attempt);
-          console.log(`⏳ AI Agent 网络错误，${delay}ms后重试...`);
-          await new Promise(r => setTimeout(r, delay));
-          continue;
+        // 请求超时（仅云端有超时）：重试只会让排队更久，直接失败
+        if (timeout > 0 && (error as Error).name === 'AbortError') {
+          throw new Error(`AI Agent 请求超时（${timeout / 1000}秒）`);
+        }
+
+        // 服务不可达时退避重试无意义，最多重试 1 次快速失败
+        if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
+          if (attempt < 1) {
+            console.log('⏳ AI Agent 无法连接服务器，1000ms后重试 1 次...');
+            await new Promise(r => setTimeout(r, 1000));
+            continue;
+          }
+          throw new Error(`AI Agent ${unreachableMessage(this.config.baseUrl)}`);
         }
 
         throw new Error(`AI Agent 调用失败: ${msg}`);
@@ -1129,6 +1197,78 @@ export class AIChatService {
 
   private shouldRetry(status: number): boolean {
     return status >= 500 || status === 429 || status === 408 || status === 402;
+  }
+}
+
+export interface AIConnectionTestResult {
+  ok: boolean;
+  messageKey: 'settingsTestOk' | 'settingsTestTimeout' | 'settingsTestNetworkError' | 'settingsTestHttpError' | 'settingsTestEmpty';
+  detail?: string;
+  model?: string;
+  latencyMs?: number;
+}
+
+/** 设置页「测试聊天」：单次轻量请求验证端点连通性，不重试、不走结构化输出，快速暴露连接问题 */
+export async function testAIConnection(
+  cfg: { baseUrl?: string; apiKey?: string; model?: string }
+): Promise<AIConnectionTestResult> {
+  const baseUrl = (cfg.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '');
+  // 本地端点不设超时：能建立连接就说明服务在运行；云端 15 秒
+  const timeout = isLocalBaseUrl(baseUrl) ? 0 : 15000;
+  const controller = new AbortController();
+  const timer = timeout > 0 ? setTimeout(() => controller.abort(), timeout) : undefined;
+  const started = Date.now();
+  try {
+    const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${cfg.apiKey || ''}`,
+      },
+      body: JSON.stringify({
+        model: cfg.model || DEFAULT_MODEL,
+        messages: [{ role: 'user', content: 'Reply with exactly: pong' }],
+        max_tokens: 64,
+        temperature: 0,
+        // 本地思考型模型（Qwen3.8 等）：与真实调用一致，带上思考档位
+        ...(isLocalBaseUrl(baseUrl) ? { chat_template_kwargs: { reasoning_effort: LOCAL_REASONING_EFFORT } } : {}),
+      }),
+      signal: controller.signal,
+    });
+    const latencyMs = Date.now() - started;
+
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const d = await res.json();
+        detail = d.error?.message || JSON.stringify(d.error || d);
+      } catch { /* ignore */ }
+      return {
+        ok: false,
+        messageKey: 'settingsTestHttpError',
+        detail: `HTTP ${res.status}${detail ? `: ${detail}` : ''}`,
+        latencyMs,
+      };
+    }
+
+    const data = await res.json();
+    const message = data.choices?.[0]?.message;
+    const content = typeof message?.content === 'string' ? message.content.trim() : '';
+    const reasoning = typeof message?.reasoning_content === 'string' ? message.reasoning_content.trim() : '';
+    const model = typeof data.model === 'string' && data.model ? data.model : (cfg.model || DEFAULT_MODEL);
+    const snippet = (content || reasoning).replace(/\s+/g, ' ').slice(0, 60);
+    if (!snippet) {
+      return { ok: false, messageKey: 'settingsTestEmpty', model, latencyMs };
+    }
+    return { ok: true, messageKey: 'settingsTestOk', detail: snippet, model, latencyMs };
+  } catch (error) {
+    const err = error as Error;
+    if (err.name === 'AbortError') {
+      return { ok: false, messageKey: 'settingsTestTimeout' };
+    }
+    return { ok: false, messageKey: 'settingsTestNetworkError', detail: err.message };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

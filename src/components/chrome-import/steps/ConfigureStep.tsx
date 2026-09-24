@@ -58,7 +58,7 @@ export const ConfigureStep: React.FC<ConfigureStepProps> = ({
               启用AI智能分析
             </label>
             <p className="text-xs text-gray-500 dark:text-gray-400">
-              为导入的书签自动生成标签和分类（需要配置Gemini API）
+              为导入的书签自动生成标签和分类（需要配置 AI API）
             </p>
           </div>
           <input
@@ -75,7 +75,7 @@ export const ConfigureStep: React.FC<ConfigureStepProps> = ({
             <div className="flex items-center gap-2">
               <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400" />
               <span className="text-sm text-amber-800 dark:text-amber-200">
-                需要先配置Gemini API密钥才能使用AI分析功能
+                需要先在设置中配置 AI API 密钥才能使用智能分析
               </span>
             </div>
           </div>

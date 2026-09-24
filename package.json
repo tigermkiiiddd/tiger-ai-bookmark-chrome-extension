@@ -1,7 +1,7 @@
 {
   "name": "tigermarkiii",
   "version": "1.0.0",
-  "description": "AI-powered bookmark manager with Gemini integration",
+  "description": "AI-powered bookmark manager with OpenAI-compatible API",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -22,7 +22,6 @@
     "test:watch": "vitest --watch"
   },
   "dependencies": {
-    "@google/generative-ai": "^0.21.0",
     "@tanstack/react-virtual": "^3.13.25",
     "d3-force": "^3.0.0",
     "date-fns": "^4.1.0",

@@ -17,8 +17,7 @@
   "host_permissions": [
     "<all_urls>",
     "http://*/*",
-    "https://*/*",
-    "https://generativelanguage.googleapis.com/*"
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js",

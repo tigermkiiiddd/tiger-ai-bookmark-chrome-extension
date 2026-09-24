@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { resolve } from 'path'
-import { copyFileSync, mkdirSync, existsSync } from 'fs'
+import { copyFileSync, mkdirSync, existsSync, cpSync } from 'fs'
 import { join } from 'path'
 
 /**
@@ -81,6 +81,14 @@ export default defineConfig({
             })
           }
 
+          // 复制 _locales 目录，保证 manifest.default_locale 可用
+          const localesSourceDir = resolve(__dirname, '_locales')
+          const localesDistDir = join(distDir, '_locales')
+          if (existsSync(localesSourceDir)) {
+            cpSync(localesSourceDir, localesDistDir, { recursive: true, force: true })
+            console.log('✓ 复制 _locales')
+          }
+
           // 复制 offscreen 文件
           const offscreenSourceDir = resolve(__dirname, 'src/offscreen')
           const offscreenDistDir = join(distDir, 'src/offscreen')
@@ -132,9 +140,6 @@ export default defineConfig({
           if (id.includes('node_modules')) {
             if (id.includes('react') || id.includes('react-dom')) {
               return 'react-vendor';
-            }
-            if (id.includes('@google/generative-ai')) {
-              return 'ai';
             }
             if (id.includes('zustand') || id.includes('date-fns') || id.includes('lru-cache')) {
               return 'utils';

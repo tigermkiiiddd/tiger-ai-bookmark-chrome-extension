@@ -3,7 +3,4 @@
  */
 export { AIService, aiService } from '../../services/ai';
 export type { AIConfig } from '../../services/ai';
-export type {
-  AIAnalysisResult as GeminiAnalysisResult,
-  PageAnalysis
-} from '../../types/index';
+export type { AIAnalysisResult, PageAnalysis } from '../../types/index';
