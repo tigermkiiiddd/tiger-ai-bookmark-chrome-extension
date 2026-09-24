@@ -58,4 +58,6 @@ export interface OrganizerSession {
   actionLog: OrganizerAction[];
   usage: OrganizerUsage | null;
   compactedAt: number | null;
+  /** 会话首次发消息时固化的库统计快照。此后整个会话周期不变（system 前缀稳定），最新变化由写工具返回提供 */
+  statsSnapshot?: string;
 }

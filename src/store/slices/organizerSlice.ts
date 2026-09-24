@@ -99,8 +99,9 @@ const ORGANIZER_SYSTEM_PROMPT = `你是 TIGERMARK 智能整理助手，负责统
 3. 复用现有分类和标签，避免重复创建同义项
 4. 删除类操作（delete_bookmarks / delete_tags）只在用户明确要求时执行
 5. 每次修改后，向用户简要说明做了什么、影响多少条
-6. 用户说"重复/冗余"时先区分层级：书签 URL 级重复 → find_duplicates；分类/标签命名重叠（同主题分散多处）→ find_structure_overlap
-7. 回复简洁明了
+6. 任务完成或告一段落时，必须用一段文字向用户汇报总结（完成了什么、影响多少条、还有什么没做），禁止只调用工具就结束回合；即使检查后无需任何修改，也要说明检查结果和结论
+7. 用户说"重复/冗余"时先区分层级：书签 URL 级重复 → find_duplicates；分类/标签命名重叠（同主题分散多处）→ find_structure_overlap
+8. 回复简洁明了
 
 书签/分类/标签的路径都用 "/" 表示层级。`;
 
@@ -304,6 +305,37 @@ const ORGANIZER_TOOLS = [
 const ALL_ORGANIZER_TOOLS = [...ORGANIZER_TOOLS, ...TAG_TOOLS];
 
 // ─── 工具函数 ───
+
+// 会触发库变化的写操作工具（执行后在其返回尾部追加最新库统计）
+const LIBRARY_WRITE_TOOLS = new Set([
+  'move_bookmarks_to_category',
+  'add_tags_to_bookmarks',
+  'remove_tags_from_bookmarks',
+  'create_category',
+  'merge_categories',
+  'archive_bookmarks',
+  'restore_bookmarks',
+  'delete_bookmarks',
+  'rename_tag',
+  'merge_tags',
+  'move_tag',
+  'delete_tags',
+]);
+
+/** 当前库统计快照。拼在 user 消息尾部（statsNote）与写工具返回尾部，system 保持纯静态 */
+function buildLibraryStats(storeGet: () => any): string {
+  const s = storeGet();
+  const allBookmarks: Bookmark[] = s.bookmarks || [];
+  const archivedCount = allBookmarks.filter((b) => b.isArchived).length;
+  let dupGroups = 0;
+  try {
+    const analysis = analyzeDuplicates(allBookmarks.filter((b) => !b.isArchived));
+    dupGroups = analysis.stats.groupsCount;
+  } catch {
+    /* 统计失败不阻断 */
+  }
+  return `书签 ${allBookmarks.length}（其中已归档 ${archivedCount}），分类 ${(s.categories || []).length}，标签 ${(s.tags || []).length}，重复/相似组 ${dupGroups}`;
+}
 
 function capResult(text: string, hint = '[已截断，请减少单次请求的数据量或分批获取]', max = MAX_RESULT_CHARS): string {
   if (text.length <= max) return text;
@@ -919,7 +951,8 @@ async function runOrganizerLoop(
   patchSession: SessionPatcher,
   getActionLog: () => OrganizerAction[],
   onAction: ((action: OrganizerAction) => void) | undefined,
-  signal: AbortSignal
+  signal: AbortSignal,
+  systemStats: string
 ): Promise<void> {
   const settings = storeGet().settings;
   await aiChatService.initialize(settings);
@@ -928,21 +961,13 @@ async function runOrganizerLoop(
   const fromSettings = Number.isFinite(declared) && declared > 0;
   const maxContext = fromSettings ? declared : DEFAULT_MAX_CONTEXT;
 
-  // 实时库统计注入 system prompt
-  const s0 = storeGet();
-  const allBookmarks: Bookmark[] = s0.bookmarks || [];
-  const archivedCount = allBookmarks.filter((b) => b.isArchived).length;
-  let dupGroups = 0;
-  try {
-    const analysis = analyzeDuplicates(allBookmarks.filter((b) => !b.isArchived));
-    dupGroups = analysis.stats.groupsCount;
-  } catch {
-    /* 统计失败不阻断 */
-  }
-  const statsPrompt = `\n\n【当前库统计】书签 ${allBookmarks.length}（其中已归档 ${archivedCount}），分类 ${(s0.categories || []).length}，标签 ${(s0.tags || []).length}，重复/相似组 ${dupGroups}。`;
-
+  // system = 静态提示词 + 会话开始时固化的统计快照（会话周期内逐字节不变，前缀缓存可命中）；
+  // 库的最新变化不回改 system/历史，由写工具的返回尾部追加实时统计传达——历史 append-only
+  const systemPrompt = systemStats
+    ? `${ORGANIZER_SYSTEM_PROMPT}\n\n【当前库统计（会话开始时快照，之后的最新变化以工具返回为准）】${systemStats}`
+    : ORGANIZER_SYSTEM_PROMPT;
   const toChatMessages = (msgs: AgentMessage[]): ChatMessage[] => [
-    { role: 'system', content: ORGANIZER_SYSTEM_PROMPT + statsPrompt },
+    { role: 'system', content: systemPrompt },
     ...msgs.flatMap((m): ChatMessage | ChatMessage[] => {
       if (m.role === 'tool') {
         if (m.toolResults && m.toolResults.length > 0) {
@@ -1064,7 +1089,12 @@ async function runOrganizerLoop(
           console.error(`[Organizer] 工具 ${tc.function.name} 执行失败:`, toolErr);
           raw = `[工具执行失败] ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`;
         }
-        toolResults.push({ toolCallId: tc.id, name: tc.function.name, result: capResult(raw, CAP_HINTS[tc.function.name]) });
+        // 写操作后在返回尾部带上最新库统计（模型据此感知环境变化；system 与历史保持不变）
+        let resultText = capResult(raw, CAP_HINTS[tc.function.name]);
+        if (LIBRARY_WRITE_TOOLS.has(tc.function.name)) {
+          resultText += `\n[当前库统计] ${buildLibraryStats(storeGet)}`;
+        }
+        toolResults.push({ toolCallId: tc.id, name: tc.function.name, result: resultText });
       }
 
       const toolMsg: AgentMessage = {
@@ -1234,8 +1264,10 @@ export function createOrganizerSlice(
       const userMsg: AgentMessage = { id: `user_${Date.now()}`, role: 'user', content: text, timestamp: Date.now() };
       const newMessages = [...session.messages, userMsg];
       const title = session.title || text.trim().slice(0, 30);
+      // 会话统计快照：首次发消息时固化写入 session，此后整个会话周期不再变化
+      const statsSnapshot = session.statsSnapshot ?? buildLibraryStats(get);
 
-      patchSession(sessionId, { messages: newMessages, title });
+      patchSession(sessionId, { messages: newMessages, title, statsSnapshot });
       set({ isOrganizerProcessing: true, organizerError: null });
       const abort = new AbortController();
       activeOrganizerAbort = abort;
@@ -1253,7 +1285,8 @@ export function createOrganizerSlice(
                 sess.id === sessionId ? { ...sess, actionLog: [...sess.actionLog, action] } : sess
               )
             ),
-          abort.signal
+          abort.signal,
+          statsSnapshot
         );
       } catch (error) {
         console.error('[Organizer] 智能整理对话失败:', error);
