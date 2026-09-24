@@ -21,7 +21,9 @@ import { chromeStorage } from '../core/storage/chrome';
 import { DomainGroupService } from './domainGroupService';
 import { tagService } from './tagService';
 import { graveyardStorage } from '../core/storage/graveyard';
-import { CHECKPOINT_VERSION } from '../constants';
+import { checkpointService } from './checkpointService';
+import { FULL_CHECKPOINT_FORMAT_VERSION } from './checkpointService';
+import type { FullCheckpointFile } from './checkpointTypes';
 
 export class StorageService {
   private static instance: StorageService;
@@ -438,84 +440,28 @@ export class StorageService {
 
   // ==================== Checkpoint 备份与恢复 ====================
 
+  /**
+   * 创建全量检查点并返回可下载的文件结构（v2 全量格式）。
+   * 覆盖主库 kv 全部键值（含截图 dataUrl）与 localStorage 全部键值，
+   * 同时快照会存入扩展内的检查点历史（见 CheckpointManagerPage）。
+   */
   async createCheckpoint(): Promise<Record<string, unknown>> {
-    const [bookmarks, tags, categories, settings, graveyard, extras] = await Promise.all([
-      bookmarkStorage.getBookmarks(),
-      tagService.getAllTags(),
-      categoryStorage.getAll(),
-      settingsStorage.getSettings(),
-      graveyardStorage.getAll(),
-      chromeStorage.get(['linkCheckProgress', 'categoryMigrationDone']),
-    ]);
+    const meta = await checkpointService.create(undefined, 'manual');
+    const record = await checkpointService.get(meta.id);
 
-    let aiArchiveCheckpoint: unknown = null;
-    try {
-      const raw = localStorage.getItem('ai_archive_checkpoint');
-      if (raw) aiArchiveCheckpoint = JSON.parse(raw);
-    } catch { /* ignore */ }
-
-    let uiState: unknown = null;
-    try {
-      const raw = localStorage.getItem('tigermark-store');
-      if (raw) uiState = JSON.parse(raw);
-    } catch { /* ignore */ }
-
-    return {
-      checkpointVersion: CHECKPOINT_VERSION,
-      checkpointDate: Date.now(),
-      stats: {
-        bookmarkCount: bookmarks.length,
-        tagCount: tags.length,
-        categoryCount: categories.length,
-        graveyardCount: graveyard.length,
-      },
-      bookmarks,
-      tags,
-      categories,
-      settings,
-      graveyard,
-      linkCheckProgress: extras.linkCheckProgress ?? null,
-      aiArchiveCheckpoint,
-      uiState,
-      categoryMigrationDone: extras.categoryMigrationDone ?? null,
+    const file: FullCheckpointFile = {
+      format: 'tigermark-full-checkpoint',
+      formatVersion: FULL_CHECKPOINT_FORMAT_VERSION,
+      meta,
+      payload: record?.payload ?? { idb: {}, localStorage: {} },
     };
+    return file as unknown as Record<string, unknown>;
   }
 
   async restoreCheckpoint(data: Record<string, unknown>): Promise<void> {
-    // 兼容旧 export 格式（无 checkpointVersion）
-    if (!data.checkpointVersion && data.bookmarks) {
-      await this.importData(data as any);
-      return;
-    }
-
-    const updates: Record<string, unknown> = {};
-    if (data.bookmarks) updates.bookmarks = data.bookmarks;
-    if (data.tags) updates.tags = data.tags;
-    if (data.categories) updates.categories = data.categories;
-    if (data.graveyard) updates.graveyard = data.graveyard;
-    if (data.linkCheckProgress != null) updates.linkCheckProgress = data.linkCheckProgress;
-    if (data.categoryMigrationDone != null) updates.categoryMigrationDone = data.categoryMigrationDone;
-
-    await chromeStorage.clear();
-    if (Object.keys(updates).length > 0) {
-      await chromeStorage.set(updates);
-    }
-
-    if (data.settings) {
-      await settingsStorage.importSettings(data.settings as Settings);
-    }
-
-    try {
-      if (data.aiArchiveCheckpoint) {
-        localStorage.setItem('ai_archive_checkpoint', JSON.stringify(data.aiArchiveCheckpoint));
-      }
-    } catch { /* localStorage full — non-critical */ }
-
-    try {
-      if (data.uiState) {
-        localStorage.setItem('tigermark-store', JSON.stringify(data.uiState));
-      }
-    } catch { /* localStorage full — non-critical */ }
+    // 兼容 v2 全量格式与 v1 旧检查点 / 纯导出格式
+    const { payload } = checkpointService.normalizeToPayload(data);
+    await checkpointService.applyPayload(payload);
   }
 
   async clearAllData(): Promise<void> {

@@ -147,9 +147,6 @@ export const FILE_LIMITS = {
   MAX_EXPORT_SIZE: 50 * 1024 * 1024 // 50MB
 } as const;
 
-// Checkpoint 版本号
-export const CHECKPOINT_VERSION = 1;
-
 // 正则表达式
 export const REGEX = {
   URL: /^https?:\/\/.+/,

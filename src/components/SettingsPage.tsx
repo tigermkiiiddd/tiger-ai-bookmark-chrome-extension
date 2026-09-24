@@ -527,14 +527,24 @@ const SettingsPage: React.FC = () => {
                 {t('settingsCheckpointDescription')}
               </p>
               <div className="space-y-3">
-                <button
-                  onClick={handleCreateCheckpoint}
-                  disabled={isCreatingCheckpoint}
-                  className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-md transition-colors"
-                >
-                  <Download className="w-4 h-4" />
-                  {isCreatingCheckpoint ? t('settingsCreatingCheckpoint') : t('settingsCreateCheckpoint')}
-                </button>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    onClick={handleCreateCheckpoint}
+                    disabled={isCreatingCheckpoint}
+                    className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-md transition-colors"
+                  >
+                    <Download className="w-4 h-4" />
+                    {isCreatingCheckpoint ? t('settingsCreatingCheckpoint') : t('settingsCreateCheckpoint')}
+                  </button>
+
+                  <Link
+                    to="/checkpoints"
+                    className="flex items-center gap-1.5 px-4 py-2 border border-blue-300 dark:border-blue-700 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/30 text-sm font-medium rounded-md transition-colors"
+                  >
+                    <Database className="w-4 h-4" />
+                    {t('ckptManageLink')}
+                  </Link>
+                </div>
 
                 <div>
                   <p className="text-sm text-gray-600 dark:text-gray-400 mb-2">

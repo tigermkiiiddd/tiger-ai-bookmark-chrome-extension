@@ -16,6 +16,7 @@ import AiArchivePage from '../src/components/AiArchivePage';
 import DedupPage from '../src/components/DedupPage';
 import RecoveryModal from '../src/components/RecoveryModal';
 import GraveyardPage from '../src/components/GraveyardPage';
+import CheckpointManagerPage from '../src/components/CheckpointManagerPage';
 import TagWorkbenchPage from '../src/components/tag-workbench/TagWorkbenchPage';
 
 const OptionsApp: React.FC = () => {
@@ -120,6 +121,7 @@ const OptionsApp: React.FC = () => {
           <Route path="/dedup" element={<DedupPage />} />
           <Route path="/tag-workbench" element={<TagWorkbenchPage />} />
           <Route path="/graveyard" element={<GraveyardPage />} />
+          <Route path="/checkpoints" element={<CheckpointManagerPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </Layout>
