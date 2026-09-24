@@ -1,7 +1,7 @@
 import React from 'react';
 import { ArrowLeft, Search, TreePine, FolderOpen, Orbit, Hash, CheckCircle2 } from 'lucide-react';
 
-type ViewTab = 'tree' | 'ai-categories' | 'cloud';
+export type ViewTab = 'tree' | 'ai-categories' | 'cloud';
 
 interface TagWorkbenchToolbarProps {
   stats: { total: number; used: number; unused: number };
