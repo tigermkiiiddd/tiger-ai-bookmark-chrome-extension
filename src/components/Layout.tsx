@@ -4,6 +4,7 @@ import { Settings, Grid, List, Search, Moon, Sun, Laptop, Plus } from 'lucide-re
 import { useBookmarkStore } from '../store/index';
 import Sidebar from './sidebar';
 import Header from './Header';
+import { OrganizeAgentView } from './organize/OrganizeAgentView';
 
 const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const location = useLocation();
@@ -14,6 +15,7 @@ const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const updateSettings = useBookmarkStore(s => s.updateSettings);
   const sidebarOpen = useBookmarkStore(s => s.sidebarOpen);
   const setSidebarOpen = useBookmarkStore(s => s.setSidebarOpen);
+  const organizerPanelOpen = useBookmarkStore(s => s.organizerPanelOpen);
   const savePageState = useBookmarkStore(s => s.savePageState);
   const restorePageState = useBookmarkStore(s => s.restorePageState);
 
@@ -146,6 +148,17 @@ const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
           {children}
         </main>
       </div>
+
+      {/* Organizer Panel（右侧可收起侧边栏） */}
+      <aside
+        className={`${
+          organizerPanelOpen ? 'w-[400px] xl:w-[440px]' : 'w-0'
+        } flex-shrink-0 bg-white dark:bg-gray-800 border-l border-gray-200 dark:border-gray-700 transition-all duration-300 overflow-hidden`}
+      >
+        <div className="h-full w-[400px] xl:w-[440px]">
+          <OrganizeAgentView />
+        </div>
+      </aside>
     </div>
   );
 };

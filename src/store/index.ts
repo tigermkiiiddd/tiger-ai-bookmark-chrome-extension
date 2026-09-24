@@ -12,6 +12,8 @@ import { aiSuggestionsInitialState, createAISuggestionsSlice } from './slices/ai
 import { settingsInitialState, createSettingsSlice } from './slices/settingsSlice';
 import { tagAgentInitialState, createTagAgentSlice } from './slices/tagAgentSlice';
 import type { AgentAction, AgentMessage } from './slices/tagAgentSlice';
+import { organizerInitialState, createOrganizerSlice } from './slices/organizerSlice';
+import type { OrganizerAction, OrganizerUsage } from './slices/organizerSlice';
 import { createSyncSlice } from './slices/syncSlice';
 import { uiInitialState, createUISlice } from './slices/uiSlice';
 
@@ -102,6 +104,14 @@ interface BookmarkStore {
   agentError: string | null;
   agentActionLog: AgentAction[];
 
+  organizerMessages: AgentMessage[];
+  isOrganizerProcessing: boolean;
+  organizerError: string | null;
+  organizerActionLog: OrganizerAction[];
+  organizerPanelOpen: boolean;
+  organizerUsage: OrganizerUsage | null;
+  organizerCompactedAt: number | null;
+
   showRecoveryModal: boolean;
   recoveryInfo: {
     canRecover: boolean;
@@ -167,6 +177,14 @@ interface BookmarkStore {
   rejectAgentAction: (actionId: string) => Promise<void>;
   undoAgentAction: (actionId: string) => Promise<void>;
   clearAgentActionLog: () => void;
+
+  sendOrganizerMessage: (text: string) => Promise<void>;
+  clearOrganizerConversation: () => void;
+  confirmOrganizerAction: (actionId: string) => void;
+  rejectOrganizerAction: (actionId: string) => Promise<void>;
+  undoOrganizerAction: (actionId: string) => Promise<void>;
+  clearOrganizerActionLog: () => void;
+  setOrganizerPanelOpen: (open: boolean) => void;
 
   clearLastBatchResult: () => void;
 
@@ -244,6 +262,7 @@ export const useBookmarkStore = create<BookmarkStore>()(
       ...settingsInitialState,
       ...uiInitialState,
       ...tagAgentInitialState,
+      ...organizerInitialState,
 
       tags: [],
       categories: [],
@@ -307,6 +326,7 @@ export const useBookmarkStore = create<BookmarkStore>()(
       ...createSyncSlice(set, get),
       ...createUISlice(set, get),
       ...createTagAgentSlice(set, get),
+      ...createOrganizerSlice(set, get),
 
       ...createCategoryActions(set, get, storageService),
       ...createTagActions(set, get, storageService),

@@ -1,0 +1,1178 @@
+import { AIChatService, type ChatMessage, type ToolDefinition } from '../../services/ai';
+import { tagService } from '../../services/tagService';
+import { categoryService } from '../../services/category';
+import { tagStorage } from '../../core/storage/tagStorage';
+import { bookmarkStorage } from '../../core/storage/bookmarks';
+import { categoryStorage } from '../../core/storage/categories';
+import { analyzeDuplicates } from '../../services/deduplication';
+import { buildTagPathByIdMap } from '../../utils/tagPath';
+import {
+  getCategoryScopeIds,
+  formatCategoryTreeForAI,
+  buildBookmarkCountMap,
+  buildCategoryPathByIdMap,
+} from '../../utils/categoryTreeBuilder';
+import type { Bookmark, Category, Tag } from '../../types';
+import {
+  TAG_AGENT_TOOLS,
+  executeTool as executeTagAgentTool,
+  type AgentMessage,
+  type AgentAction,
+} from './tagAgentSlice';
+
+const aiChatService = AIChatService.getInstance();
+
+// ─── 常量 ───
+
+const MAX_RESULT_CHARS = 4000; // 单个工具结果上限（滑动窗口契约）
+const MAX_BATCH = 50; // 写操作批量上限
+const MAX_DELETE_BATCH = 20; // delete_bookmarks 批量上限
+const MAX_ITERATIONS = 8;
+const COMPACT_RATIO = 0.8; // prompt_tokens ≥ 模型最大上下文 × 80% 时压缩
+// 未配置模型上限时的回退值：取大不取小（宁可少压也不早压）；真实超限由上游报错触发强制压缩兜底
+const DEFAULT_MAX_CONTEXT = 131072;
+const COMPACT_RETRY = 3;
+
+// ─── 类型 ───
+
+export interface OrganizerAction {
+  id: string;
+  type:
+    | 'move_bookmarks'
+    | 'add_tags'
+    | 'remove_tags'
+    | 'create_category'
+    | 'merge_categories'
+    | 'archive_bookmarks'
+    | 'restore_bookmarks'
+    | 'delete_bookmarks'
+    // 委托给标签 agent 的动作类型（撤销逻辑同 tagAgent）
+    | 'rename_tag'
+    | 'merge_tags'
+    | 'move_tag'
+    | 'delete_tags';
+  params: Record<string, unknown>;
+  result: string;
+  timestamp: number;
+  status: 'executed' | 'confirmed' | 'rejected';
+  undoData?: Record<string, unknown>;
+}
+
+export interface OrganizerUsage {
+  /** 上游最近一次成功调用返回的 usage.prompt_tokens（真实上下文占用） */
+  promptTokens: number;
+  /** 本次会话解析出的模型最大上下文（settings.aiMaxContextTokens，回退默认值） */
+  maxContext: number;
+  /** maxContext 是否来自用户设置（false = 未配置，用的默认回退值） */
+  fromSettings: boolean;
+}
+
+export interface OrganizerState {
+  organizerMessages: AgentMessage[];
+  isOrganizerProcessing: boolean;
+  organizerError: string | null;
+  organizerActionLog: OrganizerAction[];
+  /** 右侧智能整理侧边栏是否展开 */
+  organizerPanelOpen: boolean;
+  /** 最近一次上游 usage（供前端显示上下文用量进度） */
+  organizerUsage: OrganizerUsage | null;
+  /** 最近一次成功压缩的时间戳 */
+  organizerCompactedAt: number | null;
+}
+
+export const organizerInitialState: OrganizerState = {
+  organizerMessages: [],
+  isOrganizerProcessing: false,
+  organizerError: null,
+  organizerActionLog: [],
+  organizerPanelOpen: false,
+  organizerUsage: null,
+  organizerCompactedAt: null,
+};
+
+// ─── System Prompt ───
+
+const ORGANIZER_SYSTEM_PROMPT = `你是 TIGERMARK 智能整理助手，负责统一整理书签、分类与标签。
+
+可用工具：
+- list_bookmarks: 按条件列出书签（滑动窗口 offset/limit；返回 [total=N][窗口 a-b]）
+- get_bookmark_details: 批量查看书签详情（ids 或 urls，最多 10 个）
+- list_categories: 查看分类树及每类书签数（滑动窗口 offset/limit，按节点翻页）
+- find_duplicates: 查找书签级重复组（URL 相同或仅分页参数不同；滑动窗口 offset/limit）。不含"同主题不同 URL"
+- find_structure_overlap: 查找分类/标签命名相同或包含的组（结构性冗余，如 "Unity教程" vs "unity教程"、"前端" vs "前端开发"），用于合并同义结构（滑动窗口 offset/limit）
+- move_bookmarks_to_category: 批量移动书签到已存在的分类（categoryPath 必须已存在，否则先用 create_category）
+- add_tags_to_bookmarks: 批量给书签加标签（tagPaths 支持 "a/b/c"，不存在的会自动创建）
+- remove_tags_from_bookmarks: 批量移除书签上的标签
+- create_category: 按路径创建分类（如 "技术/AI"，逐段建树；已存在则复用）
+- merge_categories: 把一个分类合并进另一个（源分类不能有子分类；不支持自动撤销）
+- archive_bookmarks / restore_bookmarks: 归档/恢复书签
+- delete_bookmarks: 删除书签（最多 20 个/次；仅当用户明确要求删除时才用）
+- list_tags / get_tag_details / rename_tag / merge_tags / move_tag / delete_tags: 标签管理（参数用完整路径，如 "技术/前端/React"）
+
+工作原则：
+1. 先了解现状再行动：动手前先用查询工具确认目标对象存在
+2. 优先批量操作与完整路径；大数据集用 offset 滑窗分批查看，不要试图一次拉全量
+3. 复用现有分类和标签，避免重复创建同义项
+4. 删除类操作（delete_bookmarks / delete_tags）只在用户明确要求时执行
+5. 每次修改后，向用户简要说明做了什么、影响多少条
+6. 用户说"重复/冗余"时先区分层级：书签 URL 级重复 → find_duplicates；分类/标签命名重叠（同主题分散多处）→ find_structure_overlap
+7. 回复简洁明了
+
+书签/分类/标签的路径都用 "/" 表示层级。`;
+
+// ─── 工具 Schema ───
+
+const ORGANIZER_TOOLS: ToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'list_bookmarks',
+      description: '按条件列出书签（滑动窗口）。返回 [total=N][窗口 a-b]，用 offset/limit 翻页。每行含 id、标题、url、分类路径、标签路径。',
+      parameters: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: '按标题/url/描述模糊匹配' },
+          categoryPath: { type: 'string', description: '分类完整路径（如 "技术/AI"），含其子分类下的书签' },
+          tagPath: { type: 'string', description: '标签完整路径（如 "技术/前端"）' },
+          status: { type: 'string', enum: ['active', 'dead'], description: '按状态过滤' },
+          includeArchived: { type: 'boolean', description: '是否包含已归档，默认 false' },
+          offset: { type: 'number', description: '起始位置（从 0 开始），默认 0' },
+          limit: { type: 'number', description: '每页条数，默认 20，最大 50' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_bookmark_details',
+      description: '批量查看书签完整详情（含描述、创建时间、归档状态）。最多 10 个。',
+      parameters: {
+        type: 'object',
+        properties: {
+          ids: { type: 'array', items: { type: 'string' }, description: '书签 id 列表（来自 list_bookmarks）' },
+          urls: { type: 'array', items: { type: 'string' }, description: '书签 url 列表' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_categories',
+      description: '查看分类树（含每类书签数，滑动窗口）。返回 [totalNodes=N][窗口 a-b]，用 offset/limit 按节点翻页。',
+      parameters: {
+        type: 'object',
+        properties: {
+          offset: { type: 'number', description: '起始节点位置（从 0 开始），默认 0' },
+          limit: { type: 'number', description: '每页节点数，默认 30，最大 100' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'find_duplicates',
+      description: '查找书签级重复/相似组（URL 相同或仅分页参数不同；滑动窗口）。返回 [totalGroups=N][窗口 a-b]，用 offset/limit 翻页。每组最多 3 个样本。不含"同主题不同 URL"——那类结构性冗余请用 find_structure_overlap。',
+      parameters: {
+        type: 'object',
+        properties: {
+          offset: { type: 'number', description: '起始组位置（从 0 开始），默认 0' },
+          limit: { type: 'number', description: '每组数，默认 10，最大 20' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'find_structure_overlap',
+      description: '查找分类/标签命名相同或包含的组（结构性冗余，如 "Unity教程" vs "unity教程"、"前端" vs "前端开发"），用于合并同义结构。与书签 URL 重复无关。滑动窗口：返回 [totalGroups=N][窗口 a-b]，用 offset/limit 翻页。',
+      parameters: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['all', 'categories', 'tags'], description: '检测范围，默认 all' },
+          offset: { type: 'number', description: '起始组位置（从 0 开始），默认 0' },
+          limit: { type: 'number', description: '每组数，默认 10，最大 20' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'move_bookmarks_to_category',
+      description: `批量移动书签到指定分类（最多 ${MAX_BATCH} 个/次）。categoryPath 必须已存在，否则先用 create_category。`,
+      parameters: {
+        type: 'object',
+        properties: {
+          bookmarkIds: { type: 'array', items: { type: 'string' }, description: '书签 id 列表' },
+          urls: { type: 'array', items: { type: 'string' }, description: '书签 url 列表' },
+          categoryPath: { type: 'string', description: '目标分类完整路径（如 "技术/AI"）' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'add_tags_to_bookmarks',
+      description: `批量给书签加标签（最多 ${MAX_BATCH} 个书签/次）。tagPaths 支持 "a/b/c"，不存在的会自动创建。`,
+      parameters: {
+        type: 'object',
+        properties: {
+          bookmarkIds: { type: 'array', items: { type: 'string' } },
+          urls: { type: 'array', items: { type: 'string' } },
+          tagPaths: { type: 'array', items: { type: 'string' }, description: '标签完整路径列表' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'remove_tags_from_bookmarks',
+      description: `批量移除书签上的标签（最多 ${MAX_BATCH} 个书签/次）。`,
+      parameters: {
+        type: 'object',
+        properties: {
+          bookmarkIds: { type: 'array', items: { type: 'string' } },
+          urls: { type: 'array', items: { type: 'string' } },
+          tagPaths: { type: 'array', items: { type: 'string' }, description: '要移除的标签完整路径列表' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'create_category',
+      description: '按路径创建分类（如 "技术/AI"，逐段建树；已存在的层级会复用）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '分类完整路径' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'merge_categories',
+      description: '把一个分类合并进另一个：源分类下的书签移到目标，源分类被删除。源分类不能有子分类。不支持自动撤销。',
+      parameters: {
+        type: 'object',
+        properties: {
+          sourcePath: { type: 'string', description: '要合并掉的分类路径' },
+          targetPath: { type: 'string', description: '合并到的目标分类路径' },
+        },
+        required: ['sourcePath', 'targetPath'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'archive_bookmarks',
+      description: `批量归档书签（最多 ${MAX_BATCH} 个/次）。归档后默认不出现在普通列表。`,
+      parameters: {
+        type: 'object',
+        properties: {
+          bookmarkIds: { type: 'array', items: { type: 'string' } },
+          urls: { type: 'array', items: { type: 'string' } },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'restore_bookmarks',
+      description: `批量恢复已归档书签（最多 ${MAX_BATCH} 个/次）。`,
+      parameters: {
+        type: 'object',
+        properties: {
+          bookmarkIds: { type: 'array', items: { type: 'string' } },
+          urls: { type: 'array', items: { type: 'string' } },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'delete_bookmarks',
+      description: `永久删除书签（最多 ${MAX_DELETE_BATCH} 个/次，超出请分批调用）。仅当用户明确要求删除时使用。`,
+      parameters: {
+        type: 'object',
+        properties: {
+          bookmarkIds: { type: 'array', items: { type: 'string' } },
+          urls: { type: 'array', items: { type: 'string' } },
+        },
+      },
+    },
+  },
+];
+
+const ORGANIZER_TAG_TOOL_NAMES = TAG_AGENT_TOOLS.map((t) => t.function.name);
+const ALL_ORGANIZER_TOOLS: ToolDefinition[] = [...ORGANIZER_TOOLS, ...TAG_AGENT_TOOLS];
+
+// ─── 工具函数 ───
+
+function capResult(text: string, hint = '[已截断，请减少单次请求的数据量或分批获取]', max = MAX_RESULT_CHARS): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}\n${hint}`;
+}
+
+// 各工具截断提示（只承诺该工具真实支持的翻页/降级方式）
+const CAP_HINTS: Record<string, string> = {
+  list_bookmarks: '[已截断，请用 offset 继续获取]',
+  list_categories: '[已截断，请用 offset 继续获取]',
+  list_tags: '[已截断，请用 offset 继续获取]',
+  find_duplicates: '[已截断，请用 offset 继续获取]',
+  find_structure_overlap: '[已截断，请用 offset 继续获取]',
+  get_bookmark_details: '[已截断，请减少单次查看的数量（≤10）]',
+};
+
+// ─── 命名重叠检测（分类/标签结构性冗余） ───
+
+interface NameOverlapItem {
+  id: string;
+  name: string;
+  path: string;
+  count: number;
+}
+
+function normalizeOverlapName(name: string): string {
+  return name.trim().toLowerCase().replace(/[\s_\-·•|/\\]+/g, '');
+}
+
+function namesOverlap(a: string, b: string): boolean {
+  if (a === b) return true;
+  const min = Math.min(a.length, b.length);
+  return min >= 2 && (a.includes(b) || b.includes(a));
+}
+
+/** 贪心聚类：名称相同或互相包含（归一化后长度≥2）的项归为一组 */
+function clusterNameOverlaps(items: NameOverlapItem[]): NameOverlapItem[][] {
+  const clusters: NameOverlapItem[][] = [];
+  for (const item of items) {
+    const norm = normalizeOverlapName(item.name);
+    if (norm.length < 2) continue;
+    const target = clusters.find((c) => c.some((m) => namesOverlap(norm, normalizeOverlapName(m.name))));
+    if (target) target.push(item);
+    else clusters.push([item]);
+  }
+  return clusters.filter((c) => c.length > 1);
+}
+
+
+function resolveCategoryByPath(path: string, categories: Category[]): Category | undefined {
+  const trimmed = path.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes('/')) {
+    const segments = trimmed.split('/').map((s) => s.trim()).filter(Boolean);
+    let parentId: string | null | undefined; // undefined = 根级（parentId === null）
+    let result: Category | undefined;
+    for (const seg of segments) {
+      const match = categories.find(
+        (c) => c.name === seg && (parentId === undefined ? c.parentId === null : c.parentId === parentId)
+      );
+      if (!match) return undefined;
+      result = match;
+      parentId = match.id;
+    }
+    return result;
+  }
+  return categories.find((c) => c.name === trimmed && c.parentId === null);
+}
+
+function getDescendants(categoryId: string, categories: Category[]): Category[] {
+  const out: Category[] = [];
+  const walk = (pid: string) => {
+    for (const c of categories) {
+      if (c.parentId === pid) {
+        out.push(c);
+        walk(c.id);
+      }
+    }
+  };
+  walk(categoryId);
+  return out;
+}
+
+function resolveBookmarks(args: Record<string, unknown>, state: any): Bookmark[] {
+  const ids: string[] = Array.isArray(args.bookmarkIds) ? args.bookmarkIds.map(String) : [];
+  const urls: string[] = Array.isArray(args.urls) ? args.urls.map((u) => String(u).trim().toLowerCase()) : [];
+  if (ids.length === 0 && urls.length === 0) return [];
+  const idSet = new Set(ids);
+  const urlSet = new Set(urls);
+  const all: Bookmark[] = state.bookmarks || [];
+  return all.filter((b) => idSet.has(b.id) || (b.url && urlSet.has(b.url.trim().toLowerCase())));
+}
+
+function windowArgs(args: Record<string, unknown>, defaultLimit: number, maxLimit: number) {
+  const offset = Math.max(0, parseInt(String(args.offset ?? '0'), 10) || 0);
+  let limit = parseInt(String(args.limit ?? String(defaultLimit)), 10);
+  if (!Number.isFinite(limit) || limit < 1) limit = defaultLimit;
+  return { offset, limit: Math.min(limit, maxLimit) };
+}
+
+function bookmarkLine(b: Bookmark, catPathMap: Map<string, string>, tagPathMap: Map<string, string>): string {
+  const cat = b.categoryId ? catPathMap.get(b.categoryId) : undefined;
+  const tags = (b.tagIds || []).map((id) => tagPathMap.get(id)).filter(Boolean).join(', ');
+  return `[${b.id}] ${b.title || '(无标题)'} | ${b.url} | 分类: ${cat || '未分类'} | 标签: ${tags || '无'}${b.isArchived ? ' | 已归档' : ''}`;
+}
+
+// ─── 工具执行 ───
+
+export async function executeOrganizerTool(
+  name: string,
+  args: Record<string, unknown>,
+  storeGet: () => any,
+  onAction?: (action: OrganizerAction) => void,
+  storeSet?: (partial: any) => void
+): Promise<string> {
+  // 标签工具 → 委托给 tagAgent 的执行器（撤销逻辑在 slice 层统一处理）
+  if (ORGANIZER_TAG_TOOL_NAMES.includes(name)) {
+    return executeTagAgentTool(name, args, storeGet, (a: AgentAction) => onAction?.(a));
+  }
+
+  const state = storeGet();
+  const now = Date.now();
+  const actionId = `orgAct_${now}_${Math.random().toString(36).slice(2, 8)}`;
+  const emit = (type: OrganizerAction['type'], params: Record<string, unknown>, result: string, undoData?: Record<string, unknown>) => {
+    onAction?.({ id: actionId, type, params, result, timestamp: now, status: 'executed', undoData });
+  };
+
+  switch (name) {
+    // ── 读 ──
+    case 'list_bookmarks': {
+      const { offset, limit } = windowArgs(args, 20, MAX_BATCH);
+      let list: Bookmark[] = (state.bookmarks || []) as Bookmark[];
+      if (!args.includeArchived) list = list.filter((b) => !b.isArchived);
+
+      const text = String(args.text || '').trim().toLowerCase();
+      if (text) {
+        list = list.filter((b) =>
+          (b.title || '').toLowerCase().includes(text) ||
+          (b.url || '').toLowerCase().includes(text) ||
+          (b.description || '').toLowerCase().includes(text)
+        );
+      }
+      const categories: Category[] = state.categories || [];
+      if (args.categoryPath) {
+        const cat = resolveCategoryByPath(String(args.categoryPath), categories);
+        if (!cat) return `未找到分类 "${args.categoryPath}"，可先用 create_category 创建`;
+        const scope = getCategoryScopeIds(cat.id, categories);
+        list = list.filter((b) => b.categoryId && scope.has(b.categoryId));
+      }
+      if (args.tagPath) {
+        const tags: any[] = state.tags || [];
+        const segs = String(args.tagPath).split('/').map((s) => s.trim()).filter(Boolean);
+        let tag: any | undefined;
+        for (const seg of segs) {
+          if (!tag) {
+            tag = tags.find((t) => t.name === seg && !t.parentId);
+          } else {
+            tag = tags.find((t) => t.name === seg && t.parentId === tag.id);
+          }
+        }
+        if (!tag) return `未找到标签 "${args.tagPath}"`;
+        const idSet = new Set([tag.id, ...tags.filter((t) => {
+          let pid: string | undefined = t.parentId;
+          while (pid) {
+            if (pid === tag.id) return true;
+            const p = tags.find((x) => x.id === pid);
+            pid = p?.parentId;
+          }
+          return false;
+        }).map((t) => t.id)]);
+        list = list.filter((b) => (b.tagIds || []).some((id) => idSet.has(id)));
+      }
+      if (args.status === 'active' || args.status === 'dead') {
+        list = list.filter((b) => b.status === args.status);
+      }
+
+      const catPathMap = buildCategoryPathMap(categories);
+      const tagPathMap = buildTagPathByIdMap(state.tags || []);
+      const total = list.length;
+      const slice = list.slice(offset, offset + limit);
+      const lines = slice.map((b) => bookmarkLine(b, catPathMap, tagPathMap));
+      return `[total=${total}][窗口 ${offset + 1}-${Math.min(offset + limit, total)}]\n${lines.join('\n') || '(空)'}`;
+    }
+
+    case 'get_bookmark_details': {
+      const ids: string[] = Array.isArray(args.ids) ? args.ids.map(String).slice(0, 10) : [];
+      const urls: string[] = Array.isArray(args.urls) ? args.urls.map((u) => String(u).trim().toLowerCase()).slice(0, 10) : [];
+      if (ids.length === 0 && urls.length === 0) return '请提供 ids 或 urls（最多 10 个）';
+      const idSet = new Set(ids);
+      const urlSet = new Set(urls);
+      const all: Bookmark[] = state.bookmarks || [];
+      const found = all.filter((b) => idSet.has(b.id) || (b.url && urlSet.has(b.url.trim().toLowerCase())));
+      if (found.length === 0) return '未找到对应书签';
+      const catPathMap = buildCategoryPathMap(state.categories || []);
+      const tagPathMap = buildTagPathByIdMap(state.tags || []);
+      const lines = found.map((b) => {
+        const cat = b.categoryId ? catPathMap.get(b.categoryId) : undefined;
+        const tags = (b.tagIds || []).map((id) => tagPathMap.get(id)).filter(Boolean).join(', ');
+        return `[${b.id}] ${b.title || '(无标题)'}\n  url: ${b.url}\n  描述: ${b.description || '无'}\n  分类: ${cat || '未分类'} | 标签: ${tags || '无'}\n  状态: ${b.status}${b.isArchived ? '（已归档）' : ''} | 创建于: ${new Date(b.createdAt).toLocaleDateString()}`;
+      });
+      return lines.join('\n\n');
+    }
+
+    case 'list_categories': {
+      const categories: Category[] = state.categories || [];
+      if (categories.length === 0) return '(暂无分类)';
+      const countMap = buildBookmarkCountMap((state.bookmarks || []) as Bookmark[]);
+      const lines = formatCategoryTreeForAI(categories, countMap).split('\n').filter(Boolean);
+      const { offset, limit } = windowArgs(args, 30, 100);
+      const total = lines.length;
+      const slice = lines.slice(offset, offset + limit);
+      return `[totalNodes=${total}][窗口 ${offset + 1}-${Math.min(offset + limit, total)}]\n${slice.join('\n')}`;
+    }
+
+    case 'find_structure_overlap': {
+      const scope = String(args.scope || 'all');
+      const { offset, limit } = windowArgs(args, 10, 20);
+      const categories: Category[] = state.categories || [];
+      const tags: Tag[] = state.tags || [];
+      const bookmarks = (state.bookmarks || []) as Bookmark[];
+
+      const catCount = new Map<string, number>();
+      bookmarks.forEach((b) => {
+        if (b.categoryId) catCount.set(b.categoryId, (catCount.get(b.categoryId) || 0) + 1);
+      });
+      const tagCount = new Map<string, number>();
+      bookmarks.forEach((b) => {
+        (b.tagIds || []).forEach((tid) => tagCount.set(tid, (tagCount.get(tid) || 0) + 1));
+      });
+
+      const catPathMap = buildCategoryPathByIdMap(categories);
+      const tagPathMap = buildTagPathByIdMap(tags);
+
+      interface LabeledGroup { label: '分类' | '标签'; group: NameOverlapItem[] }
+      const allGroups: LabeledGroup[] = [];
+      if (scope !== 'tags' && categories.length > 0) {
+        const items: NameOverlapItem[] = categories.map((c) => ({
+          id: c.id,
+          name: c.name,
+          path: catPathMap.get(c.id) || c.name,
+          count: catCount.get(c.id) || 0,
+        }));
+        clusterNameOverlaps(items).forEach((g) => allGroups.push({ label: '分类', group: g }));
+      }
+      if (scope !== 'categories' && tags.length > 0) {
+        const items: NameOverlapItem[] = tags.map((tg) => ({
+          id: tg.id,
+          name: tg.name,
+          path: tagPathMap.get(tg.id) || tg.name,
+          count: tagCount.get(tg.id) || 0,
+        }));
+        clusterNameOverlaps(items).forEach((g) => allGroups.push({ label: '标签', group: g }));
+      }
+      if (allGroups.length === 0) return '未发现分类/标签命名重叠（名称相同或包含的组）';
+
+      const total = allGroups.length;
+      const slice = allGroups.slice(offset, offset + limit);
+      const lines = slice.map(({ label, group }, i) => {
+        const items = group.map((it) => `   - ${it.path} (${it.count}书签)`).join('\n');
+        return `${offset + i + 1}. [${label}] "${normalizeOverlapName(group[0].name)}":\n${items}`;
+      });
+      return `[totalGroups=${total}][窗口 ${offset + 1}-${Math.min(offset + limit, total)}]\n${lines.join('\n\n')}`;
+    }
+
+    case 'find_duplicates': {
+      const { offset, limit } = windowArgs(args, 10, 20);
+      const active = ((state.bookmarks || []) as Bookmark[]).filter((b) => !b.isArchived);
+      const analysis = analyzeDuplicates(active);
+      const groups = [...analysis.exactGroups, ...analysis.similarGroups];
+      const total = groups.length;
+      if (total === 0) return '未发现重复/相似书签';
+      const slice = groups.slice(offset, offset + limit);
+      const lines = slice.map((g) => {
+        const samples = g.bookmarks.slice(0, 3).map((b) => `[${b.id}] ${b.title || '(无标题)'} | ${b.url}`).join('\n    ');
+        const more = g.bookmarks.length > 3 ? `\n    …还有 ${g.bookmarks.length - 3} 条` : '';
+        return `${g.type === 'exact' ? '[完全重复]' : '[相似]'} (${g.bookmarks.length} 条)\n    ${samples}${more}`;
+      });
+      return `[totalGroups=${total}][窗口 ${offset + 1}-${Math.min(offset + limit, total)}]\n${lines.join('\n\n')}`;
+    }
+
+    // ── 写：书签 ──
+    case 'move_bookmarks_to_category': {
+      const bookmarks = resolveBookmarks(args, state);
+      if (bookmarks.length === 0) return '未找到对应书签，请先用 list_bookmarks 确认';
+      if (bookmarks.length > MAX_BATCH) return `一次最多移动 ${MAX_BATCH} 个，当前 ${bookmarks.length} 个，请分批调用`;
+      const categories: Category[] = state.categories || [];
+      const target = resolveCategoryByPath(String(args.categoryPath || ''), categories);
+      if (!target) return `未找到分类 "${args.categoryPath}"，可先用 create_category 创建`;
+
+      const items = bookmarks.map((b) => ({ id: b.id, oldCategoryId: b.categoryId ?? null }));
+      await state.updateBookmarksBatch(
+        items.map((it) => ({ id: it.id, patch: { categoryId: target.id } as Partial<Bookmark> }))
+      );
+      const result = `已将 ${bookmarks.length} 个书签移到分类 "${target.name}"`;
+      emit('move_bookmarks', { count: bookmarks.length, categoryPath: String(args.categoryPath) }, result, { items });
+      return result;
+    }
+
+    case 'add_tags_to_bookmarks': {
+      const bookmarks = resolveBookmarks(args, state);
+      if (bookmarks.length === 0) return '未找到对应书签，请先用 list_bookmarks 确认';
+      if (bookmarks.length > MAX_BATCH) return `一次最多处理 ${MAX_BATCH} 个，当前 ${bookmarks.length} 个，请分批调用`;
+      const tagPaths: string[] = Array.isArray(args.tagPaths) ? args.tagPaths.map((p) => String(p).trim()).filter(Boolean) : [];
+      if (tagPaths.length === 0) return '请提供 tagPaths（如 ["技术/前端"]）';
+
+      const newTagIds = await tagService.ensureTagIds(tagPaths); // 直接写 tagStorage → 刷新 store
+      storeSet?.({ tags: await tagStorage.getAll() });
+
+      const items = bookmarks.map((b) => ({ id: b.id, oldTagIds: [...(b.tagIds || [])] }));
+      for (const b of bookmarks) {
+        const merged = Array.from(new Set([...(b.tagIds || []), ...newTagIds]));
+        await bookmarkStorage.updateBookmark(b.id, { tagIds: merged });
+      }
+      await state.loadBookmarks({ silent: true });
+      const result = `已给 ${bookmarks.length} 个书签添加标签：${tagPaths.join(', ')}`;
+      emit('add_tags', { count: bookmarks.length, tagPaths }, result, { items });
+      return result;
+    }
+
+    case 'remove_tags_from_bookmarks': {
+      const bookmarks = resolveBookmarks(args, state);
+      if (bookmarks.length === 0) return '未找到对应书签，请先用 list_bookmarks 确认';
+      if (bookmarks.length > MAX_BATCH) return `一次最多处理 ${MAX_BATCH} 个，当前 ${bookmarks.length} 个，请分批调用`;
+      const tagPaths: string[] = Array.isArray(args.tagPaths) ? args.tagPaths.map((p) => String(p).trim()).filter(Boolean) : [];
+      if (tagPaths.length === 0) return '请提供 tagPaths';
+
+      const tags: any[] = state.tags || [];
+      const targetIds = new Set<string>();
+      for (const path of tagPaths) {
+        const segs = path.split('/').map((s) => s.trim()).filter(Boolean);
+        let tag: any | undefined;
+        for (const seg of segs) {
+          if (!tag) {
+            tag = tags.find((t) => t.name === seg && !t.parentId);
+          } else {
+            tag = tags.find((t) => t.name === seg && t.parentId === tag.id);
+          }
+        }
+        if (tag) targetIds.add(tag.id);
+      }
+      if (targetIds.size === 0) return `未找到标签：${tagPaths.join(', ')}`;
+
+      const items = bookmarks.map((b) => ({ id: b.id, oldTagIds: [...(b.tagIds || [])] }));
+      for (const b of bookmarks) {
+        const kept = (b.tagIds || []).filter((id) => !targetIds.has(id));
+        await bookmarkStorage.updateBookmark(b.id, { tagIds: kept });
+      }
+      await state.loadBookmarks({ silent: true });
+      const result = `已从 ${bookmarks.length} 个书签移除标签：${tagPaths.join(', ')}`;
+      emit('remove_tags', { count: bookmarks.length, tagPaths }, result, { items });
+      return result;
+    }
+
+    case 'create_category': {
+      const path = String(args.path || '').trim();
+      if (!path) return '请提供 path（如 "技术/AI"）';
+      const segments = path.split('/').map((s) => s.trim()).filter(Boolean);
+      let parentId: string | null = null;
+      let currentId: string | undefined;
+      const createdIds: string[] = [];
+
+      for (const seg of segments) {
+        const st = storeGet();
+        const existing = (st.categories as Category[]).find((c) => c.name === seg && c.parentId === parentId);
+        if (existing) {
+          currentId = existing.id;
+          parentId = existing.id;
+          continue;
+        }
+        if (parentId === null) {
+          currentId = await st.createCategory(seg);
+        } else {
+          await st.createSubCategory(parentId, seg);
+          const after = (storeGet().categories as Category[]).find((c) => c.name === seg && c.parentId === parentId);
+          if (!after) return `创建子分类 "${seg}" 失败`;
+          currentId = after.id;
+        }
+        if (!currentId) return `创建分类 "${seg}" 失败`;
+        createdIds.push(currentId);
+        parentId = currentId;
+      }
+
+      const result = `已确保分类存在: "${path}"${createdIds.length ? `（新建 ${createdIds.length} 级）` : '（复用已有）'}`;
+      if (createdIds.length > 0) {
+        emit('create_category', { path }, result, { createdIds });
+      }
+      return result;
+    }
+
+    case 'merge_categories': {
+      const sourcePath = String(args.sourcePath || '').trim();
+      const targetPath = String(args.targetPath || '').trim();
+      if (!sourcePath || !targetPath) return '请提供 sourcePath 和 targetPath';
+      const categories: Category[] = state.categories || [];
+      const source = resolveCategoryByPath(sourcePath, categories);
+      const target = resolveCategoryByPath(targetPath, categories);
+      if (!source) return `未找到源分类 "${sourcePath}"`;
+      if (!target) return `未找到目标分类 "${targetPath}"，可先用 create_category 创建`;
+      if (source.id === target.id) return '源与目标是同一分类';
+
+      const descendants = getDescendants(source.id, categories).map((d) => d.id);
+      if (descendants.includes(target.id)) return '目标分类在源分类的子树内，不能合并';
+      const children = categories.filter((c) => c.parentId === source.id);
+      if (children.length > 0) return `源分类含子分类（${children.map((c) => c.name).join(', ')}），请先移动子分类再合并`;
+
+      await categoryService.mergeCategories(source.id, target.id); // 直接写 storage → 刷新 store
+      await state.loadBookmarks({ silent: true });
+      storeSet?.({ categories: await categoryStorage.getAll() });
+      const result = `已把 "${sourcePath}" 合并进 "${targetPath}"（源分类已删除，此操作不支持自动撤销）`;
+      emit('merge_categories', { sourcePath, targetPath }, result);
+      return result;
+    }
+
+    case 'archive_bookmarks': {
+      const bookmarks = resolveBookmarks(args, state).filter((b) => !b.isArchived);
+      if (bookmarks.length === 0) return '未找到可归档的书签（可能已全部归档）';
+      if (bookmarks.length > MAX_BATCH) return `一次最多处理 ${MAX_BATCH} 个，当前 ${bookmarks.length} 个，请分批调用`;
+      const items = bookmarks.map((b) => ({ id: b.id, wasArchived: !!b.isArchived, oldArchivedAt: b.archivedAt ?? null }));
+      await state.updateBookmarksBatch(
+        items.map((it) => ({ id: it.id, patch: { isArchived: true, archivedAt: Date.now() } as Partial<Bookmark> }))
+      );
+      const result = `已归档 ${bookmarks.length} 个书签`;
+      emit('archive_bookmarks', { count: bookmarks.length }, result, { items });
+      return result;
+    }
+
+    case 'restore_bookmarks': {
+      const all: Bookmark[] = state.bookmarks || [];
+      const targets = resolveBookmarks(args, state).filter((b) => b.isArchived);
+      if (targets.length === 0) return `未找到已归档的书签（库中共 ${all.length} 个书签，请确认 ids/urls）`;
+      if (targets.length > MAX_BATCH) return `一次最多处理 ${MAX_BATCH} 个，当前 ${targets.length} 个，请分批调用`;
+      const items = targets.map((b) => ({ id: b.id, wasArchived: !!b.isArchived, oldArchivedAt: b.archivedAt ?? null }));
+      await state.updateBookmarksBatch(
+        items.map((it) => ({ id: it.id, patch: { isArchived: false, archivedAt: undefined } as Partial<Bookmark> }))
+      );
+      const result = `已恢复 ${targets.length} 个书签`;
+      emit('restore_bookmarks', { count: targets.length }, result, { items });
+      return result;
+    }
+
+    case 'delete_bookmarks': {
+      const bookmarks = resolveBookmarks(args, state);
+      if (bookmarks.length === 0) return '未找到对应书签，请先用 list_bookmarks 确认';
+      if (bookmarks.length > MAX_DELETE_BATCH) return `一次最多删除 ${MAX_DELETE_BATCH} 个，当前 ${bookmarks.length} 个，请分批调用`;
+      const ids = bookmarks.map((b) => b.id);
+      await state.batchDeleteBookmarks(ids);
+      const result = `已删除 ${bookmarks.length} 个书签（拒绝可自动恢复）`;
+      emit('delete_bookmarks', { count: bookmarks.length }, result, { bookmarks });
+      return result;
+    }
+
+    default:
+      return `未知工具: ${name}`;
+  }
+}
+
+// 分类 id → 完整路径（复用 categoryTreeBuilder 的 buildCategoryPathByIdMap）
+function buildCategoryPathMap(categories: Category[]): Map<string, string> {
+  return buildCategoryPathByIdMap(categories);
+}
+
+// ─── Compact：按模型声明的最大上下文 × 80% 触发 ───
+
+const COMPACT_INSTRUCTION = `你是书签整理助手的上下文压缩模块。下面是要压缩的对话中段（含用户请求、助手回复与工具调用结果）。请将其压缩为结构化摘要，严格按以下结构输出（某项没有则填"无"）：
+【目标】用户最终想完成什么
+【已完成】已执行的整理操作（含关键参数与结果）
+【阻碍】失败、被拒绝/撤销的操作或卡住的地方
+【下一步】接下来应该做什么
+【其他重要信息】对继续任务重要的其他语义信息
+
+只输出摘要本身，不要额外解释。
+
+对话内容：
+`;
+
+async function summarizeMiddle(middleText: string): Promise<string> {
+  const res = await aiChatService.chatWithTools(
+    [{ role: 'user', content: COMPACT_INSTRUCTION + middleText }],
+    [],
+    { temperature: 0.2, maxTokens: 800 }
+  );
+  const text = (res.content || '').trim();
+  if (!text) throw new Error('压缩摘要为空');
+  return text;
+}
+
+function extractActionState(log: OrganizerAction[]): string {
+  if (log.length === 0) return '（无已执行动作）';
+  const lines = log.slice(-30).map(
+    (a) => `- [${a.type}] ${JSON.stringify(a.params).slice(0, 120)} → ${a.result}（状态: ${a.status}）`
+  );
+  return lines.join('\n');
+}
+
+/**
+ * 压缩历史：保留头（首条 user 前）+ 尾（最后一段 assistant 及其 tool 配对），
+ * 中段替换为「LLM 结构化摘要 + 可执行状态提取」。
+ * LLM 摘要失败 → 重试；多次仍失败则抛错（不用代码兜语义的底）。
+ */
+async function compactHistory(messages: AgentMessage[], log: OrganizerAction[]): Promise<AgentMessage[]> {
+  const firstUserIdx = messages.findIndex((m) => m.role === 'user');
+  if (firstUserIdx < 0) throw new Error('对话中没有用户消息，无法压缩');
+
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant') {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  if (lastAssistantIdx <= firstUserIdx + 1) return messages; // 中段太短，无需压缩
+
+  const head = messages.slice(0, firstUserIdx + 1);
+  const tail = messages.slice(lastAssistantIdx);
+  const middle = messages.slice(firstUserIdx + 1, lastAssistantIdx);
+
+  const middleText = capResult(
+    middle
+      .map((m) => {
+        let line = `[${m.role}] ${m.content || ''}`;
+        if (m.toolCalls?.length) line += `\n(调用工具: ${m.toolCalls.map((tc) => tc.function.name).join(', ')})`;
+        if (m.toolResults?.length) {
+          for (const r of m.toolResults) line += `\n[${r.name}] ${r.result.slice(0, 300)}`;
+        }
+        return line;
+      })
+      .join('\n\n'),
+    undefined,
+    12000
+  );
+
+  let summary = '';
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < COMPACT_RETRY; attempt++) {
+    try {
+      summary = await summarizeMiddle(middleText);
+      break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  if (!summary) {
+    throw new Error(
+      `上下文压缩失败（已重试 ${COMPACT_RETRY} 次）: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`
+    );
+  }
+
+  const compactMsg: AgentMessage = {
+    id: `compact_${Date.now()}`,
+    role: 'user',
+    content: `[上下文已压缩：中间对话被摘要替换。如需精确数据，请重新调用查询工具]\n\n${summary}\n\n[可执行状态提取]\n${extractActionState(log)}`,
+    timestamp: Date.now(),
+  };
+
+  return [...head, compactMsg, ...tail];
+}
+
+/** 上游报"上下文超限"的常见错误特征（OpenAI/Anthropic/vLLM/Ollama 等） */
+function isContextOverflowError(message: string): boolean {
+  return /maximum context|context length|context_length|prompt is too long|too many tokens|token count exceeds|exceeds the (maximum )?context|max[_-]?tokens? (limit|exceeded)|input is too long/i.test(
+    message
+  );
+}
+
+// ─── ReAct 循环 ───
+
+async function runOrganizerLoop(
+  initialMessages: AgentMessage[],
+  storeGet: () => any,
+  storeSet: (partial: any) => void,
+  onUpdate: (msgs: AgentMessage[]) => void,
+  onAction?: (action: OrganizerAction) => void
+): Promise<void> {
+  const settings = storeGet().settings;
+  await aiChatService.initialize(settings);
+
+  const declared = Number(settings.aiMaxContextTokens);
+  const fromSettings = Number.isFinite(declared) && declared > 0;
+  const maxContext = fromSettings ? declared : DEFAULT_MAX_CONTEXT;
+
+  // 实时库统计注入 system prompt
+  const s0 = storeGet();
+  const allBookmarks: Bookmark[] = s0.bookmarks || [];
+  const archivedCount = allBookmarks.filter((b) => b.isArchived).length;
+  let dupGroups = 0;
+  try {
+    const analysis = analyzeDuplicates(allBookmarks.filter((b) => !b.isArchived));
+    dupGroups = analysis.stats.groupsCount;
+  } catch {
+    /* 统计失败不阻断 */
+  }
+  const statsPrompt = `\n\n【当前库统计】书签 ${allBookmarks.length}（其中已归档 ${archivedCount}），分类 ${(s0.categories || []).length}，标签 ${(s0.tags || []).length}，重复/相似组 ${dupGroups}。`;
+
+  const toChatMessages = (msgs: AgentMessage[]): ChatMessage[] => [
+    { role: 'system', content: ORGANIZER_SYSTEM_PROMPT + statsPrompt },
+    ...msgs.flatMap((m): ChatMessage | ChatMessage[] => {
+      if (m.role === 'tool') {
+        if (m.toolResults && m.toolResults.length > 0) {
+          return m.toolResults.map(
+            (r): ChatMessage => ({ role: 'tool', content: r.result, tool_call_id: r.toolCallId, name: r.name })
+          );
+        }
+        return [{ role: 'tool', content: m.content, tool_call_id: '', name: '' }];
+      }
+      if (m.role === 'assistant') {
+        const cm: ChatMessage = { role: 'assistant', content: m.content };
+        if (m.toolCalls) cm.tool_calls = m.toolCalls;
+        if (m.reasoningContent) cm.reasoning_content = m.reasoningContent;
+        return [cm];
+      }
+      return [{ role: m.role, content: m.content }];
+    }),
+  ];
+
+  let currentMessages = initialMessages;
+  let chatMessages = toChatMessages(currentMessages);
+  let lastPromptTokens: number | undefined;
+
+  const applyCompaction = (compacted: AgentMessage[]) => {
+    currentMessages = compacted;
+    chatMessages = toChatMessages(compacted);
+    onUpdate(compacted);
+    storeSet({ organizerCompactedAt: Date.now() });
+    // 以压缩后新调用的 usage 为准，避免旧的高值导致下一轮立即再压
+    lastPromptTokens = undefined;
+  };
+
+  type ChatResponse = Awaited<ReturnType<typeof aiChatService.chatWithTools>>;
+  const doChatCall = async (): Promise<ChatResponse> => {
+    try {
+      return await aiChatService.chatWithTools(chatMessages, ALL_ORGANIZER_TOOLS);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isContextOverflowError(msg)) throw err;
+      // 上游报上下文超限（常见于未配置/低估模型上限）：强制压缩后重试一次
+      const compacted = await compactHistory(currentMessages, storeGet().organizerActionLog || []);
+      if (compacted === currentMessages) throw err; // 没有可压缩的中段，原样抛出
+      applyCompaction(compacted);
+      return aiChatService.chatWithTools(chatMessages, ALL_ORGANIZER_TOOLS);
+    }
+  };
+
+  for (let i = 0; i < MAX_ITERATIONS; i++) {
+    // Compact：基于上游返回的真实 usage.prompt_tokens，达到模型最大上下文 80% 时压缩
+    if (i > 0 && typeof lastPromptTokens === 'number' && lastPromptTokens >= maxContext * COMPACT_RATIO) {
+      const compacted = await compactHistory(currentMessages, storeGet().organizerActionLog || []);
+      if (compacted !== currentMessages) applyCompaction(compacted);
+    }
+
+    const response = await doChatCall();
+    if (typeof response.usage?.prompt_tokens === 'number') {
+      lastPromptTokens = response.usage.prompt_tokens;
+      storeSet({ organizerUsage: { promptTokens: lastPromptTokens, maxContext, fromSettings } });
+    }
+
+    const assistantMsg: AgentMessage = {
+      id: `assistant_${Date.now()}_${i}`,
+      role: 'assistant',
+      content: response.content || '',
+      toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
+      reasoningContent: response.reasoningContent,
+      timestamp: Date.now(),
+    };
+    currentMessages = [...currentMessages, assistantMsg];
+    onUpdate(currentMessages);
+
+    if (response.toolCalls.length === 0) break;
+
+    const toolResults: { toolCallId: string; name: string; result: string }[] = [];
+    for (const tc of response.toolCalls) {
+      let parsedArgs: Record<string, unknown> = {};
+      try {
+        parsedArgs = JSON.parse(tc.function.arguments);
+      } catch {
+        /* 参数解析失败 → 空参数，执行器会给出明确提示 */
+      }
+      const raw = await executeOrganizerTool(tc.function.name, parsedArgs, storeGet, onAction, storeSet);
+      toolResults.push({ toolCallId: tc.id, name: tc.function.name, result: capResult(raw, CAP_HINTS[tc.function.name]) });
+    }
+
+    const toolMsg: AgentMessage = {
+      id: `tool_${Date.now()}_${i}`,
+      role: 'tool',
+      content: toolResults.map((r) => `[${r.name}] ${r.result}`).join('\n\n'),
+      toolResults,
+      timestamp: Date.now(),
+    };
+    currentMessages = [...currentMessages, toolMsg];
+    onUpdate(currentMessages);
+
+    const nextAssistant: ChatMessage = { role: 'assistant', content: response.content || '', tool_calls: response.toolCalls };
+    if (response.reasoningContent) nextAssistant.reasoning_content = response.reasoningContent;
+    chatMessages.push(
+      nextAssistant,
+      ...toolResults.map((r): ChatMessage => ({ role: 'tool', content: r.result, tool_call_id: r.toolCallId, name: r.name }))
+    );
+  }
+}
+
+// ─── Store Slice ───
+
+export function createOrganizerSlice(
+  set: (partial: any) => void,
+  get: () => any
+) {
+  return {
+    ...organizerInitialState,
+
+    sendOrganizerMessage: async (text: string) => {
+      const state = get();
+      if (state.isOrganizerProcessing) return;
+      const userMsg: AgentMessage = { id: `user_${Date.now()}`, role: 'user', content: text, timestamp: Date.now() };
+      const newMessages = [...state.organizerMessages, userMsg];
+      set({ organizerMessages: newMessages, isOrganizerProcessing: true, organizerError: null });
+      try {
+        await runOrganizerLoop(
+          newMessages,
+          get,
+          (p) => set(p),
+          (msgs) => set({ organizerMessages: msgs }),
+          (action) => set((s: OrganizerState) => ({ organizerActionLog: [...s.organizerActionLog, action] }))
+        );
+      } catch (error) {
+        console.error('智能整理对话失败:', error);
+        set({ organizerError: error instanceof Error ? error.message : '对话失败' });
+      } finally {
+        set({ isOrganizerProcessing: false });
+      }
+    },
+
+    setOrganizerPanelOpen: (open: boolean) => set({ organizerPanelOpen: open }),
+
+    clearOrganizerConversation: () =>
+      set({ organizerMessages: [], organizerError: null, organizerUsage: null, organizerCompactedAt: null }),
+
+    confirmOrganizerAction: (actionId: string) => {
+      set((s: OrganizerState) => ({
+        organizerActionLog: s.organizerActionLog.map((a) =>
+          a.id === actionId ? { ...a, status: 'confirmed' as const } : a
+        ),
+      }));
+    },
+
+    rejectOrganizerAction: async (actionId: string) => {
+      const state = get();
+      const action = state.organizerActionLog.find((a: OrganizerAction) => a.id === actionId);
+      if (!action) return;
+      set((s: OrganizerState) => ({
+        organizerActionLog: s.organizerActionLog.map((a) =>
+          a.id === actionId ? { ...a, status: 'rejected' as const } : a
+        ),
+      }));
+      if (action.undoData) await state.undoOrganizerAction(actionId);
+    },
+
+    undoOrganizerAction: async (actionId: string) => {
+      const state = get();
+      const action = state.organizerActionLog.find((a: OrganizerAction) => a.id === actionId);
+      if (!action) return;
+      if (!action.undoData) {
+        set({ organizerError: '该操作不支持自动撤销，请手动处理' });
+        return;
+      }
+      try {
+        const d = action.undoData as any;
+        switch (action.type) {
+          case 'move_bookmarks': {
+            await state.updateBookmarksBatch(
+              (d.items || []).map((it: any) => ({
+                id: it.id,
+                patch: { categoryId: it.oldCategoryId ?? null } as Partial<Bookmark>,
+              }))
+            );
+            break;
+          }
+          case 'add_tags':
+          case 'remove_tags': {
+            await state.updateBookmarksBatch(
+              (d.items || []).map((it: any) => ({
+                id: it.id,
+                patch: { tagIds: it.oldTagIds || [] } as Partial<Bookmark>,
+              }))
+            );
+            set({ tags: await tagStorage.getAll() });
+            break;
+          }
+          case 'create_category': {
+            const createdIds: string[] = d.createdIds || [];
+            for (const id of [...createdIds].reverse()) {
+              try {
+                await categoryService.deleteCategory(id);
+              } catch {
+                /* 单个删除失败不阻断其余 */
+              }
+            }
+            await state.loadBookmarks({ silent: true });
+            set({ categories: await categoryStorage.getAll() });
+            break;
+          }
+          case 'merge_categories': {
+            set({ organizerError: '合并操作不支持自动撤销，请手动处理' });
+            return;
+          }
+          case 'archive_bookmarks':
+          case 'restore_bookmarks': {
+            await state.updateBookmarksBatch(
+              (d.items || []).map((it: any) => ({
+                id: it.id,
+                patch: { isArchived: !!it.wasArchived, archivedAt: it.oldArchivedAt ?? undefined } as Partial<Bookmark>,
+              }))
+            );
+            break;
+          }
+          case 'delete_bookmarks': {
+            const bookmarks: Bookmark[] = d.bookmarks || [];
+            for (const b of bookmarks) {
+              await state.addBookmark(b); // 按 URL 去重回灌
+            }
+            await state.loadBookmarks({ silent: true });
+            break;
+          }
+          // ── 委托的标签动作（撤销逻辑同 tagAgent）──
+          case 'rename_tag': {
+            await state.renameTag(d.tagId, d.oldName);
+            break;
+          }
+          case 'move_tag': {
+            await state.moveTag(d.tagId, d.oldParentId || undefined);
+            break;
+          }
+          case 'delete_tags': {
+            const { deletedTags, affectedBookmarks } = d;
+            await tagStorage.batchInsert(deletedTags);
+            if (affectedBookmarks?.length) {
+              for (const { bookmarkId, tagIds } of affectedBookmarks) {
+                await bookmarkStorage.updateBookmark(bookmarkId, { tagIds });
+              }
+            }
+            await state.loadBookmarks({ silent: true });
+            set({ tags: await tagStorage.getAll() });
+            break;
+          }
+          case 'merge_tags': {
+            set({ organizerError: '合并操作不支持自动撤销，请手动处理' });
+            return;
+          }
+        }
+      } catch (error) {
+        set({ organizerError: `撤销失败: ${error instanceof Error ? error.message : '未知错误'}` });
+      }
+    },
+
+    clearOrganizerActionLog: () => set({ organizerActionLog: [] }),
+  };
+}

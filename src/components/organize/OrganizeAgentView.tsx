@@ -1,0 +1,342 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Send, Loader2, Bot, User, Wrench, Trash2, Sparkles, Check, X, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { useBookmarkStore } from '../../store';
+import type { OrganizerAction } from '../../store/slices/organizerSlice';
+import { t } from '../../i18n';
+
+const ToolCallCard: React.FC<{ name: string }> = ({ name }) => (
+  <div className="flex items-center gap-2 px-3 py-2 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-700 dark:text-amber-400">
+    <Wrench className="w-3.5 h-3.5" />
+    <span>{t('organizeToolCall')}: <span className="font-medium">{name}</span></span>
+  </div>
+);
+
+const getActionDescription = (action: OrganizerAction): string => {
+  const p = action.params;
+  switch (action.type) {
+    case 'move_bookmarks':
+      return t('organizeActMove', [String(p.count), String(p.categoryPath || '')]);
+    case 'add_tags':
+      return t('organizeActAddTags', [String(p.count), ((p.tagPaths as string[]) || []).join(', ')]);
+    case 'remove_tags':
+      return t('organizeActRemoveTags', [String(p.count), ((p.tagPaths as string[]) || []).join(', ')]);
+    case 'create_category':
+      return t('organizeActCreateCategory', [String(p.path || '')]);
+    case 'merge_categories':
+      return t('organizeActMergeCategories', [String(p.sourcePath || ''), String(p.targetPath || '')]);
+    case 'archive_bookmarks':
+      return t('organizeActArchive', [String(p.count)]);
+    case 'restore_bookmarks':
+      return t('organizeActRestore', [String(p.count)]);
+    case 'delete_bookmarks':
+      return t('organizeActDelete', [String(p.count)]);
+    case 'rename_tag':
+      return t('organizeActRenameTag', [String(p.tagPath || ''), String(p.newName || '')]);
+    case 'merge_tags':
+      return t('organizeActMergeTags', [((p.sourcePaths as string[]) || []).join(', '), String(p.targetPath || '')]);
+    case 'move_tag':
+      return t('organizeActMoveTag', [String(p.tagPath || ''), String(p.parentPath || t('organizeRoot'))]);
+    case 'delete_tags':
+      return t('organizeActDeleteTags', [((p.tagPaths as string[]) || []).map((n: string) => `"${n}"`).join(', ')]);
+    default:
+      return action.type;
+  }
+};
+
+const getActionIcon = (type: OrganizerAction['type']): React.ReactNode => {
+  const base = 'font-medium text-xs';
+  switch (type) {
+    case 'move_bookmarks': return <span className={`text-blue-500 ${base}`}>{t('organizeIcoMove')}</span>;
+    case 'add_tags': return <span className={`text-purple-500 ${base}`}>{t('organizeIcoAddTags')}</span>;
+    case 'remove_tags': return <span className={`text-cyan-500 ${base}`}>{t('organizeIcoRemoveTags')}</span>;
+    case 'create_category': return <span className={`text-green-600 ${base}`}>{t('organizeIcoCreateCategory')}</span>;
+    case 'merge_categories': return <span className={`text-purple-500 ${base}`}>{t('organizeIcoMergeCategories')}</span>;
+    case 'archive_bookmarks': return <span className={`text-amber-600 ${base}`}>{t('organizeIcoArchive')}</span>;
+    case 'restore_bookmarks': return <span className={`text-teal-500 ${base}`}>{t('organizeIcoRestore')}</span>;
+    case 'delete_bookmarks': return <span className={`text-red-500 ${base}`}>{t('organizeIcoDelete')}</span>;
+    case 'rename_tag': return <span className={`text-blue-500 ${base}`}>{t('organizeIcoRenameTag')}</span>;
+    case 'merge_tags': return <span className={`text-purple-500 ${base}`}>{t('organizeIcoMergeTags')}</span>;
+    case 'move_tag': return <span className={`text-cyan-500 ${base}`}>{t('organizeIcoMoveTag')}</span>;
+    case 'delete_tags': return <span className={`text-red-500 ${base}`}>{t('organizeIcoDeleteTags')}</span>;
+    default: return null;
+  }
+};
+
+const SUGGESTIONS = [
+  { key: 'organizeSuggest1', placeholder: 'organizeSuggest1' },
+  { key: 'organizeSuggest2', placeholder: 'organizeSuggest2' },
+  { key: 'organizeSuggest3', placeholder: 'organizeSuggest3' },
+];
+
+export const OrganizeAgentView: React.FC = () => {
+  const messages = useBookmarkStore(s => s.organizerMessages);
+  const isProcessing = useBookmarkStore(s => s.isOrganizerProcessing);
+  const error = useBookmarkStore(s => s.organizerError);
+  const usage = useBookmarkStore(s => s.organizerUsage);
+  const compactedAt = useBookmarkStore(s => s.organizerCompactedAt);
+  const sendOrganizerMessage = useBookmarkStore(s => s.sendOrganizerMessage);
+  const clearOrganizerConversation = useBookmarkStore(s => s.clearOrganizerConversation);
+  const organizerActionLog = useBookmarkStore(s => s.organizerActionLog);
+  const confirmOrganizerAction = useBookmarkStore(s => s.confirmOrganizerAction);
+  const rejectOrganizerAction = useBookmarkStore(s => s.rejectOrganizerAction);
+  const clearOrganizerActionLog = useBookmarkStore(s => s.clearOrganizerActionLog);
+
+  const [input, setInput] = useState('');
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // 自动滚动到底部
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, isProcessing]);
+
+  const handleSend = useCallback(async () => {
+    const text = input.trim();
+    if (!text || isProcessing) return;
+    setInput('');
+    await sendOrganizerMessage(text);
+  }, [input, isProcessing, sendOrganizerMessage]);
+
+  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSend();
+    }
+  }, [handleSend]);
+
+  const hasMessages = messages.length > 0;
+  const pendingActions = organizerActionLog.filter(a => a.status === 'executed');
+  const hasActions = pendingActions.length > 0;
+
+  return (
+    <div className="flex flex-col h-full w-full">
+      {/* 面板头部 */}
+      <div className="flex items-center justify-between px-4 py-3 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
+        <div className="flex items-center gap-2">
+          <div className="p-1.5 bg-purple-100 dark:bg-purple-900/40 rounded-lg">
+            <Sparkles className="w-4 h-4 text-purple-600 dark:text-purple-400" />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">{t('organizeTitle')}</h3>
+            <p className="text-xs text-gray-500 dark:text-gray-400">{t('organizeSubtitle')}</p>
+          </div>
+        </div>
+        {hasMessages && (
+          <button
+            onClick={clearOrganizerConversation}
+            className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors"
+            title={t('organizeClearConversation')}
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      {/* 上下文用量进度（上游真实 usage.prompt_tokens） */}
+      {usage && (
+        <div className="px-4 py-2 border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/40">
+          <div className="flex items-center justify-between text-[11px] text-gray-500 dark:text-gray-400 mb-1.5">
+            <span className="flex items-center gap-1.5">
+              {t('organizeUsageLabel')}
+              {!usage.fromSettings && (
+                <span className="px-1.5 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400 font-medium">
+                  {t('organizeUsageDefault')}
+                </span>
+              )}
+              {compactedAt && (
+                <span className="px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-900/40 text-purple-600 dark:text-purple-300 font-medium">
+                  {t('organizeCompacted')}
+                </span>
+              )}
+            </span>
+            <span className="tabular-nums">
+              {usage.promptTokens.toLocaleString()} / {usage.maxContext.toLocaleString()} tokens · {Math.round((usage.promptTokens / usage.maxContext) * 100)}%
+            </span>
+          </div>
+          <div className="h-1.5 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${
+                usage.promptTokens >= usage.maxContext * 0.8
+                  ? 'bg-red-500'
+                  : usage.promptTokens >= usage.maxContext * 0.6
+                    ? 'bg-amber-500'
+                    : 'bg-blue-500'
+              }`}
+              style={{ width: `${Math.min((usage.promptTokens / usage.maxContext) * 100, 100)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* 审批面板 */}
+      {hasActions && (
+        <div className="border-b border-gray-200 dark:border-gray-700 bg-amber-50/60 dark:bg-amber-900/10">
+          <div className="flex items-center justify-between px-4 py-2 border-b border-amber-100 dark:border-amber-800/30">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+              <span className="text-xs font-semibold text-amber-800 dark:text-amber-300">{t('organizeApprove')}</span>
+              <span className="text-xs text-amber-600 dark:text-amber-400">({pendingActions.length})</span>
+            </div>
+            <button
+              onClick={clearOrganizerActionLog}
+              className="p-1 text-amber-600/60 hover:text-amber-700 dark:text-amber-400/60 dark:hover:text-amber-300 rounded transition-colors"
+              title={t('organizeClearLog')}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="max-h-[160px] overflow-y-auto px-3 py-2 space-y-2">
+            {pendingActions.map((action) => (
+              <div
+                key={action.id}
+                className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs bg-white dark:bg-gray-800 border-amber-200 dark:border-amber-800/40"
+              >
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2 mb-0.5">
+                    {getActionIcon(action.type)}
+                    <span className="text-gray-700 dark:text-gray-300 truncate">
+                      {getActionDescription(action)}
+                    </span>
+                  </div>
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400">
+                    <AlertTriangle className="w-3 h-3" />
+                    {t('organizePending')}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    onClick={() => confirmOrganizerAction(action.id)}
+                    className="p-1.5 text-green-600 hover:bg-green-100 dark:text-green-400 dark:hover:bg-green-900/30 rounded-md transition-colors"
+                    title={t('organizeConfirm')}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={() => rejectOrganizerAction(action.id)}
+                    className="p-1.5 text-red-500 hover:bg-red-100 dark:text-red-400 dark:hover:bg-red-900/30 rounded-md transition-colors"
+                    title={t('organizeReject')}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 消息列表 */}
+      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {!hasMessages && (
+          <div className="flex flex-col items-center justify-center h-full text-gray-400 space-y-3">
+            <Bot className="w-12 h-12 opacity-30" />
+            <p className="text-sm text-center">{t('organizeEmptyTitle')}</p>
+            <div className="space-y-1.5 text-xs text-center">
+              <p className="text-gray-500 dark:text-gray-500">{t('organizeTry')}</p>
+              {SUGGESTIONS.map((s) => (
+                <button
+                  key={s.key}
+                  onClick={() => {
+                    setInput(t(s.key));
+                    inputRef.current?.focus();
+                  }}
+                  className="block px-3 py-1.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg hover:border-purple-300 dark:hover:border-purple-700 transition-colors text-gray-600 dark:text-gray-400"
+                >
+                  "{t(s.key)}"
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {messages.map((msg) => (
+          <div key={msg.id} className={`flex gap-2.5 ${msg.role === 'user' ? 'flex-row-reverse' : 'flex-row'}`}>
+            {/* 头像 */}
+            <div className={`shrink-0 w-7 h-7 rounded-full flex items-center justify-center ${
+              msg.role === 'user'
+                ? 'bg-blue-100 dark:bg-blue-900/40'
+                : msg.role === 'tool'
+                ? 'bg-amber-100 dark:bg-amber-900/40'
+                : 'bg-purple-100 dark:bg-purple-900/40'
+            }`}>
+              {msg.role === 'user' ? (
+                <User className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              ) : msg.role === 'tool' ? (
+                <Wrench className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+              ) : (
+                <Bot className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+              )}
+            </div>
+
+            {/* 消息内容 */}
+            <div className={`max-w-[85%] space-y-2 ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+              {msg.toolCalls && msg.toolCalls.length > 0 && (
+                <div className="space-y-1.5">
+                  {msg.toolCalls.map((tc) => (
+                    <ToolCallCard key={tc.id} name={tc.function.name} />
+                  ))}
+                </div>
+              )}
+
+              {msg.content && (
+                <div className={`px-3.5 py-2.5 rounded-2xl text-sm whitespace-pre-wrap ${
+                  msg.role === 'user'
+                    ? 'bg-blue-600 text-white rounded-br-md'
+                    : msg.role === 'tool'
+                    ? 'bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 rounded-bl-md'
+                    : 'bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-200 rounded-bl-md shadow-sm'
+                }`}>
+                  {msg.content}
+                </div>
+              )}
+            </div>
+          </div>
+        ))}
+
+        {/* 正在处理指示 */}
+        {isProcessing && (
+          <div className="flex gap-2.5">
+            <div className="shrink-0 w-7 h-7 rounded-full bg-purple-100 dark:bg-purple-900/40 flex items-center justify-center">
+              <Bot className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+            </div>
+            <div className="px-3.5 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl rounded-bl-md shadow-sm">
+              <Loader2 className="w-4 h-4 animate-spin text-purple-500" />
+            </div>
+          </div>
+        )}
+
+        {/* 错误提示 */}
+        {error && (
+          <div className="px-3 py-2 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
+            {error}
+          </div>
+        )}
+
+        <div ref={messagesEndRef} />
+      </div>
+
+      {/* 输入框 */}
+      <div className="px-4 py-3 border-t border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
+        <div className="flex items-end gap-2">
+          <textarea
+            ref={inputRef}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={isProcessing ? t('organizeProcessing') : t('organizePlaceholder')}
+            disabled={isProcessing}
+            rows={1}
+            className="flex-1 px-3 py-2.5 text-sm bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500/50 focus:border-purple-400 text-gray-900 dark:text-gray-100 resize-none min-h-[40px] max-h-[120px] disabled:opacity-50"
+          />
+          <button
+            onClick={handleSend}
+            disabled={isProcessing || !input.trim()}
+            className="p-2.5 bg-purple-600 hover:bg-purple-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl transition-colors shrink-0"
+          >
+            <Send className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

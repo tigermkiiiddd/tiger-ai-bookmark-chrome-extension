@@ -128,6 +128,8 @@ export interface Settings {
   aiApiKey?: string;
   aiApiBaseUrl?: string; // OpenAI兼容API基础URL
   aiModel?: string; // 模型名称
+  /** 模型最大上下文(tokens)：智能整理按 80% 触发压缩，按本地模型实际值填写 */
+  aiMaxContextTokens?: number;
   aiProcessingDelay?: number;
   aiMaxConcurrent?: number;
   aiRateLimitMode?: 'conservative' | 'balanced' | 'aggressive';
@@ -172,9 +174,6 @@ export interface AIAnalysisResult {
   /** 决策理由 */
   categoryReason?: string;
 }
-
-/** @deprecated 使用 AIAnalysisResult */
-export type GeminiAnalysisResult = AIAnalysisResult;
 
 // 页面分析类型
 export interface PageInfo {

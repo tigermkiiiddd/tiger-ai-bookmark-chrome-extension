@@ -1,6 +1,7 @@
 import React from 'react';
-import { Menu, Settings, Plus, Skull } from 'lucide-react';
+import { Menu, Settings, Plus, Skull, Wand2 } from 'lucide-react';
 import { useNavigate, useLocation } from 'react-router-dom';
+import { useBookmarkStore } from '../store/index';
 import { t } from '../i18n';
 
 interface HeaderProps {
@@ -18,6 +19,8 @@ const Header: React.FC<HeaderProps> = ({
 }) => {
   const navigate = useNavigate();
   const location = useLocation();
+  const organizerPanelOpen = useBookmarkStore(s => s.organizerPanelOpen);
+  const setOrganizerPanelOpen = useBookmarkStore(s => s.setOrganizerPanelOpen);
 
   const openAddBookmarkPopup = () => {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
@@ -73,6 +76,14 @@ const Header: React.FC<HeaderProps> = ({
         >
           <Plus className="w-4 h-4" />
           <span className="hidden sm:inline">{t('headerAddBookmark')}</span>
+        </button>
+
+        <button
+          onClick={() => setOrganizerPanelOpen(!organizerPanelOpen)}
+          className={`p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-md transition-colors ${organizerPanelOpen ? 'text-purple-600 dark:text-purple-400 bg-purple-50 dark:bg-purple-900/30' : ''}`}
+          title={t('organizeTitle')}
+        >
+          <Wand2 className="w-5 h-5 text-gray-600 dark:text-gray-300" />
         </button>
 
         <button
