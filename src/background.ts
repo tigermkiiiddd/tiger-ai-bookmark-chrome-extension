@@ -495,6 +495,85 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+// ═══════════════════════════════════════════
+// 消息路由表
+// 新增消息类型时在这里加一个条目，不再改监听器本体。
+// kind 说明：
+//   promise-data  → handler 返回 Promise，成功包 {success:true,data}，失败包 {success:false,error}
+//   promise-raw   → handler 返回 Promise，结果原样作为响应
+//   callback      → handler 自行调用 sendResponse（旧式回调签名）
+//   sync          → 同步返回值即响应
+//   pass-through  → 不在此响应（如转发给 offscreen 的消息）
+// ═══════════════════════════════════════════
+
+type MessageSender = chrome.runtime.MessageSender;
+type ResponseCallback = (response: unknown) => void;
+
+type MessageRoute =
+  | { kind: 'promise-data'; run: (payload: any, sender: MessageSender) => Promise<unknown> }
+  | { kind: 'promise-raw'; run: (payload: any, sender: MessageSender) => Promise<unknown> }
+  | { kind: 'callback'; run: (payload: any, sendResponse: ResponseCallback) => void }
+  | { kind: 'sync'; run: (payload: any, sender: MessageSender) => unknown }
+  | { kind: 'pass-through' };
+
+const MESSAGE_ROUTES: Record<string, MessageRoute> = {
+  ADD_BOOKMARK: { kind: 'callback', run: (payload, sendResponse) => handleAddBookmark(payload, sendResponse) },
+  ANALYZE_PAGE: { kind: 'callback', run: (payload, sendResponse) => handleAnalyzePage(payload, sendResponse) },
+  PING: { kind: 'sync', run: () => ({ success: true, message: 'Background script is alive' }) },
+  WATCH_BOOKMARK_TAB_REDIRECT: {
+    kind: 'sync',
+    run: (payload) => {
+      const p = payload as { tabId?: number; bookmarkId?: string; initialUrl?: string };
+      if (p?.tabId != null && p.bookmarkId && p.initialUrl) {
+        startWatchingBookmarkTab(p.tabId, p.bookmarkId, p.initialUrl);
+      }
+      return { success: true };
+    },
+  },
+  CAPTURE_URL: {
+    kind: 'promise-raw',
+    run: (payload) => handleCaptureUrl(payload.url, { extractSEO: !!payload.extractSEO }),
+  },
+  EXTRACT_PAGE_CONTENT_FOR_AI: {
+    kind: 'promise-raw',
+    run: (payload) => handleExtractPageContentForAI(payload.url, { captureScreenshot: !!payload.captureScreenshot }),
+  },
+  CAPTURE_ACTIVE_TAB: {
+    kind: 'promise-raw',
+    run: (payload, sender) => handleCaptureActiveTab(payload?.tabId ?? sender.tab?.id),
+  },
+  CAPTURE_SCREENSHOT: {
+    // Legacy fallback: capture the sender's tab
+    kind: 'promise-raw',
+    run: (payload, sender) => handleCaptureActiveTab(payload?.tabId ?? sender.tab?.id),
+  },
+  GET_SCREENSHOT: {
+    kind: 'promise-raw',
+    run: (_payload, sender) => handleCaptureActiveTab(sender.tab?.id),
+  },
+  BATCH_CHECK_LINKS: { kind: 'promise-data', run: (payload) => handleBatchCheckLinks(payload) },
+  GET_LINK_CHECK_PROGRESS: { kind: 'promise-data', run: () => handleGetLinkCheckProgress() },
+  PAUSE_LINK_CHECK: { kind: 'promise-data', run: () => handlePauseLinkCheck() },
+  RESUME_LINK_CHECK: { kind: 'promise-data', run: () => handleResumeLinkCheck() },
+  STOP_LINK_CHECK: { kind: 'promise-data', run: () => handleStopLinkCheck() },
+  COMPRESS_IMAGE: { kind: 'pass-through' },
+  // 已废弃：使用 BATCH_CHECK_LINKS 替代
+  CHECK_BROKEN_LINKS: { kind: 'sync', run: () => ({ success: true, brokenLinks: [] }) },
+  GET_BOOKMARKS: { kind: 'promise-data', run: (payload) => handleGetBookmarks(payload) },
+  GET_CHROME_BOOKMARKS: { kind: 'promise-data', run: () => handleGetChromeBookmarks() },
+  IMPORT_CHROME_BOOKMARKS: { kind: 'promise-data', run: (payload) => handleImportChromeBookmarks(payload) },
+  SYNC_CHROME_BOOKMARKS: { kind: 'promise-data', run: (payload) => handleSyncChromeBookmarks(payload) },
+  EXPORT_TO_CHROME: { kind: 'promise-data', run: (payload) => handleExportToChrome(payload) },
+  AI_BOOKMARK_ENRICH: {
+    kind: 'promise-data',
+    run: async (payload) => {
+      await handleAiBookmarkEnrich(payload);
+      return undefined;
+    },
+  },
+  CONTENT_SCRIPT_READY: { kind: 'sync', run: () => ({ success: true }) },
+};
+
 // 监听来自popup和content script的消息
 chrome.runtime.onMessage.addListener((message: ChromeMessage, sender, sendResponse) => {
   console.log('🔄 Background收到消息:', message.type, { sender: sender.tab?.url });
@@ -507,154 +586,35 @@ chrome.runtime.onMessage.addListener((message: ChromeMessage, sender, sendRespon
   }
 
   try {
-    switch (message.type) {
-      case 'ADD_BOOKMARK':
-        handleAddBookmark(message.payload, sendResponse);
+    const route = MESSAGE_ROUTES[message.type];
+    if (!route) {
+      console.warn('⚠️ 未知消息类型:', message.type);
+      sendResponse({ success: false, error: '未知消息类型' });
+      return false;
+    }
+
+    switch (route.kind) {
+      case 'promise-data':
+        route.run(message.payload, sender)
+          .then(result => sendResponse({ success: true, data: result }))
+          .catch(error => sendResponse({ success: false, error: error.message }));
         return true; // 保持消息通道开放
 
-      case 'ANALYZE_PAGE':
-        handleAnalyzePage(message.payload, sendResponse);
+      case 'promise-raw':
+        route.run(message.payload, sender)
+          .then(result => sendResponse(result))
+          .catch(error => sendResponse({ success: false, error: error.message }));
         return true;
 
-      case 'PING':
-        sendResponse({ success: true, message: 'Background script is alive' });
+      case 'callback':
+        route.run(message.payload, sendResponse);
+        return true;
+
+      case 'sync':
+        sendResponse(route.run(message.payload, sender));
         return false;
 
-      case 'WATCH_BOOKMARK_TAB_REDIRECT': {
-        const payload = message.payload as {
-          tabId?: number;
-          bookmarkId?: string;
-          initialUrl?: string;
-        };
-        if (
-          payload?.tabId != null &&
-          payload.bookmarkId &&
-          payload.initialUrl
-        ) {
-          startWatchingBookmarkTab(
-            payload.tabId,
-            payload.bookmarkId,
-            payload.initialUrl
-          );
-        }
-        sendResponse({ success: true });
-        return false;
-      }
-
-      case 'CAPTURE_URL':
-        handleCaptureUrl(message.payload.url, { extractSEO: !!message.payload.extractSEO })
-          .then(result => sendResponse(result));
-        return true;
-
-      case 'EXTRACT_PAGE_CONTENT_FOR_AI':
-        handleExtractPageContentForAI(message.payload.url, {
-          captureScreenshot: !!message.payload.captureScreenshot,
-        }).then(result => sendResponse(result));
-        return true;
-
-      case 'CAPTURE_ACTIVE_TAB':
-        handleCaptureActiveTab(message.payload?.tabId ?? sender.tab?.id)
-          .then(result => sendResponse(result));
-        return true;
-
-      case 'BATCH_CHECK_LINKS':
-        handleBatchCheckLinks(message.payload)
-          .then(result => sendResponse({ success: true, data: result }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'GET_LINK_CHECK_PROGRESS':
-        handleGetLinkCheckProgress()
-          .then(result => sendResponse({ success: true, data: result }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'PAUSE_LINK_CHECK':
-        handlePauseLinkCheck()
-          .then(result => sendResponse({ success: true, data: result }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'RESUME_LINK_CHECK':
-        handleResumeLinkCheck()
-          .then(result => sendResponse({ success: true, data: result }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'STOP_LINK_CHECK':
-        handleStopLinkCheck()
-          .then(result => sendResponse({ success: true, data: result }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'CAPTURE_SCREENSHOT': {
-        // Legacy fallback: capture the sender's tab
-        const tid = message.payload?.tabId ?? sender.tab?.id;
-        handleCaptureActiveTab(tid)
-          .then(result => sendResponse(result));
-        return true;
-      }
-
-      case 'GET_SCREENSHOT': {
-        const tid2 = sender.tab?.id;
-        handleCaptureActiveTab(tid2)
-          .then(result => sendResponse(result));
-        return true;
-      }
-
-      case 'COMPRESS_IMAGE':
-        // Forward to offscreen document — don't respond here, let offscreen handle it
-        return false;
-
-      // 已废弃：使用 BATCH_CHECK_LINKS 替代
-      case 'CHECK_BROKEN_LINKS':
-        // 功能已移除，返回空结果
-        sendResponse({ success: true, brokenLinks: [] });
-        return false;
-
-      case 'GET_BOOKMARKS':
-        handleGetBookmarks(message.payload)
-          .then(result => sendResponse({ success: true, data: result }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'GET_CHROME_BOOKMARKS':
-        handleGetChromeBookmarks()
-          .then(result => sendResponse({ success: true, data: result }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'IMPORT_CHROME_BOOKMARKS':
-        handleImportChromeBookmarks(message.payload)
-          .then(result => sendResponse({ success: true, data: result }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'SYNC_CHROME_BOOKMARKS':
-        handleSyncChromeBookmarks(message.payload)
-          .then(result => sendResponse({ success: true, data: result }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'EXPORT_TO_CHROME':
-        handleExportToChrome(message.payload)
-          .then(result => sendResponse({ success: true, data: result }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'AI_BOOKMARK_ENRICH':
-        handleAiBookmarkEnrich(message.payload)
-          .then(() => sendResponse({ success: true }))
-          .catch(error => sendResponse({ success: false, error: error.message }));
-        return true;
-
-      case 'CONTENT_SCRIPT_READY':
-        sendResponse({ success: true });
-        return false;
-
-      default:
-        console.warn('⚠️ 未知消息类型:', message.type);
-        sendResponse({ success: false, error: '未知消息类型' });
+      case 'pass-through':
         return false;
     }
   } catch (error) {
