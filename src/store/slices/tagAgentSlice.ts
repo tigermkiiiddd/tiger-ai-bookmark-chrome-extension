@@ -40,6 +40,14 @@ export const tagAgentInitialState: TagAgentState = {
   agentActionLog: [],
 };
 
+// 滑动窗口参数解析（与 organizerSlice 同契约）
+function windowArgs(args: Record<string, unknown>, defaultLimit: number, maxLimit: number) {
+  const offset = Math.max(0, parseInt(String(args.offset ?? '0'), 10) || 0);
+  let limit = parseInt(String(args.limit ?? String(defaultLimit)), 10);
+  if (!Number.isFinite(limit) || limit < 1) limit = defaultLimit;
+  return { offset, limit: Math.min(limit, maxLimit) };
+}
+
 // ─── 工具 Schema（全部使用完整路径） ───
 
 export const TAG_AGENT_TOOLS = [
@@ -47,7 +55,7 @@ export const TAG_AGENT_TOOLS = [
     type: 'function' as const,
     function: {
       name: 'list_tags',
-      description: '列出标签及其使用统计。返回值用完整路径标识（如 "技术/前端/React"）。',
+      description: '列出标签及其使用统计（滑动窗口）。返回值用完整路径标识（如 "技术/前端/React"）。返回 [totalTags=N][窗口 a-b]，用 offset/limit 翻页。',
       parameters: {
         type: 'object',
         properties: {
@@ -63,6 +71,14 @@ export const TAG_AGENT_TOOLS = [
           maxDepth: {
             type: 'number',
             description: '最多返回几层标签，包含起始层本身。默认1=只显示根标签/指定rootTag本身；2=再显示一层子标签；0=不限制层级，全部展开',
+          },
+          offset: {
+            type: 'number',
+            description: '起始标签行位置（从 0 开始），默认 0',
+          },
+          limit: {
+            type: 'number',
+            description: '每页标签行数，默认 50，最大 200',
           },
         },
         required: [],
@@ -155,7 +171,7 @@ export const TAG_AGENT_TOOLS = [
 // ─── 统一路径解析 ───
 
 /** 按完整路径解析标签：含 / → 逐层 walk，不含 / → 仅匹配根级 */
-function resolveTagByPath(input: string, tags: any[]): any | undefined {
+export function resolveTagByPath(input: string, tags: any[]): any | undefined {
   const trimmed = input.trim();
 
   // 1. 路径解析："技术/前端/React" → 逐层 name+parentId walk
@@ -216,7 +232,7 @@ async function buildSubtreeCounts(): Promise<Map<string, number>> {
 
 // ─── 工具执行 ───
 
-async function executeTool(
+export async function executeTool(
   name: string,
   args: Record<string, unknown>,
   storeGet: () => any,
@@ -230,13 +246,15 @@ async function executeTool(
       const filter = String(args.filter || 'all');
       const rootTag = String(args.rootTag || '');
       const maxDepth = typeof args.maxDepth === 'number' ? args.maxDepth : 1;
+      const { offset, limit } = windowArgs(args, 50, 200);
       const tagTree = await tagService.getTagTree();
       const counts = await tagService.getTagCounts();
       const subtreeCounts = await buildSubtreeCounts();
       // 构建 tagId→fullPath 映射
       const allTags = await tagStorage.getAll();
       const pathMap = buildTagPathByIdMap(allTags);
-      const lines: string[] = [];
+      const headerLines: string[] = [];
+      const tagLines: string[] = [];
 
       let startNodes = tagTree;
       if (rootTag) {
@@ -253,7 +271,7 @@ async function executeTool(
         if (!rootNode) return `未在标签树中找到 "${rootTag}"`;
         startNodes = [rootNode];
         const depthLabel = maxDepth === 0 ? '全部层级' : `${maxDepth}层(包含起始标签)`;
-        lines.push(`# 从 "${pathMap.get(target.id) || target.name}" 展开 (${depthLabel}, filter=${filter})`);
+        headerLines.push(`# 从 "${pathMap.get(target.id) || target.name}" 展开 (${depthLabel}, filter=${filter})`);
       }
 
       function walk(nodes: any[], indent: string, depth: number) {
@@ -266,7 +284,7 @@ async function executeTool(
             (filter === 'unused' && subtreeCount === 0) ||
             (filter === 'used' && subtreeCount > 0);
           if (shouldShow) {
-            lines.push(`${indent}- ${fullPath} (${count} 个书签, 子树共 ${subtreeCount} 个)`);
+            tagLines.push(`${indent}- ${fullPath} (${count} 个书签, 子树共 ${subtreeCount} 个)`);
           }
           if (node.children?.length && (maxDepth === 0 || depth < maxDepth)) {
             walk(node.children, indent + '  ', depth + 1);
@@ -274,12 +292,17 @@ async function executeTool(
         }
       }
       walk(startNodes, '', 1);
-      return lines.join('\n') || '暂无标签';
+      if (tagLines.length === 0) return '暂无标签';
+
+      const total = tagLines.length;
+      const slice = tagLines.slice(offset, offset + limit);
+      return [...headerLines, `[totalTags=${total}][窗口 ${offset + 1}-${Math.min(offset + limit, total)}]`, ...slice].join('\n');
     }
 
     case 'get_tag_details': {
       const tagPaths = (args.tagPaths as string[]) || [];
       if (tagPaths.length === 0) return '未提供标签路径';
+      if (tagPaths.length > 20) return `一次最多查看 20 个标签，当前 ${tagPaths.length} 个，请分批调用`;
       const freshBookmarks = await bookmarkStorage.getBookmarks();
       const counts = await tagService.getTagCounts();
       const subtreeCounts = await buildSubtreeCounts();
