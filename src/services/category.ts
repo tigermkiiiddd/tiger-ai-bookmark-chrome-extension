@@ -99,6 +99,111 @@ export class CategoryService {
     }
     return categories;
   }
+
+  /** 按路径逐段查找/创建分类（如 "技术/AI"），最多 4 级，返回叶节点 */
+  async ensureCategoryPath(fullPath: string): Promise<Category> {
+    const normalizedPath = fullPath
+      .split('/')
+      .map(p => p.trim())
+      .filter(Boolean)
+      .slice(0, 4)
+      .join('/');
+
+    if (!normalizedPath) {
+      throw new Error('分类路径不能为空');
+    }
+
+    const categories = await categoryStorage.getAll();
+    const pathParts = normalizedPath.split('/');
+
+    let parentId: string | null = null;
+    let leafCategory: Category | null = null;
+
+    for (let i = 0; i < pathParts.length; i++) {
+      const part = pathParts[i].trim();
+      const level = i + 1;
+
+      let category = categories.find(
+        (c) => c.name === part && c.parentId === parentId
+      );
+
+      if (!category) {
+        category = {
+          id: `category_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+          name: part,
+          icon: this.getDefaultCategoryIcon(part, level),
+          color: this.getDefaultCategoryColor(part, level),
+          parentId,
+          createdAt: Date.now(),
+        };
+        categories.push(category);
+      }
+
+      leafCategory = category;
+      parentId = category.id;
+    }
+
+    await categoryStorage.saveBatch(categories);
+
+    if (!leafCategory) {
+      throw new Error(`无法创建分类路径: ${normalizedPath}`);
+    }
+
+    return leafCategory;
+  }
+
+  private getDefaultCategoryIcon(name: string, level: number): string {
+    const iconMap: Record<string, string> = {
+      技术: '💻',
+      商业: '💼',
+      教育: '📚',
+      娱乐: '🎮',
+      生活: '🏠',
+      新闻: '📰',
+      工具: '🔧',
+      文档: '📄',
+      前端开发: '🎨',
+      后端技术: '⚙️',
+      移动开发: '📱',
+      数据科学: '📊',
+      人工智能: '🤖',
+      云计算: '☁️',
+      'React框架': '⚛️',
+      'Vue框架': '💚',
+      'Node.js': '🟢',
+    };
+
+    return (
+      iconMap[name] || (level === 1 ? '📁' : level === 2 ? '📂' : '📄')
+    );
+  }
+
+  private getDefaultCategoryColor(name: string, level: number): string {
+    const colorMap: Record<string, string> = {
+      技术: '#3b82f6',
+      商业: '#10b981',
+      教育: '#f59e0b',
+      娱乐: '#ef4444',
+      生活: '#8b5cf6',
+      新闻: '#06b6d4',
+      工具: '#6b7280',
+      文档: '#84cc16',
+      前端开发: '#ec4899',
+      后端技术: '#f97316',
+      移动开发: '#14b8a6',
+      数据科学: '#8b5cf6',
+      人工智能: '#f59e0b',
+      云计算: '#06b6d4',
+      'React框架': '#3b82f6',
+      'Vue框架': '#10b981',
+      'Node.js': '#84cc16',
+    };
+
+    return (
+      colorMap[name] ||
+      (level === 1 ? '#6b7280' : level === 2 ? '#9ca3af' : '#d1d5db')
+    );
+  }
 }
 
 export const categoryService = new CategoryService();

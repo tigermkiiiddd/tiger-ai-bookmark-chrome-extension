@@ -1,8 +1,7 @@
-import { StorageService } from '../../services/storage';
 import { AIService } from '../../services/ai';
+import { settingsStorage } from '../../core/storage/settings';
 import type { Settings } from '../../types/index';
 
-const storageService = StorageService.getInstance();
 const aiService = AIService.getInstance();
 
 export const settingsInitialState = {
@@ -21,7 +20,7 @@ export function createSettingsSlice(
   return {
     loadSettings: async () => {
       try {
-        const settings = await storageService.getSettings();
+        const settings = await settingsStorage.getSettings();
         set({ settings });
       } catch (error) {
         set({ error: error instanceof Error ? error.message : '加载设置失败' });
@@ -30,7 +29,7 @@ export function createSettingsSlice(
 
     updateSettings: async (updates: any) => {
       try {
-        await storageService.updateSettings(updates);
+        await settingsStorage.updateSettings(updates);
 
         const state = get();
         const newSettings = { ...state.settings, ...updates };

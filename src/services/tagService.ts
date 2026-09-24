@@ -201,6 +201,20 @@ export class TagService {
     return counts;
   }
 
+  /** 标签用量统计，key 为标签名（与 tagId 计数版的 getTagCounts 区分） */
+  async getTagStats(bookmarksOverride?: Bookmark[]): Promise<Record<string, number>> {
+    const [counts, tags] = await Promise.all([
+      this.getTagCounts(bookmarksOverride),
+      tagStorage.getAll(),
+    ]);
+    const tagMap = new Map(tags.map(t => [t.id, t.name]));
+    const result: Record<string, number> = {};
+    counts.forEach((count, tagId) => {
+      result[tagMap.get(tagId) || tagId] = count;
+    });
+    return result;
+  }
+
   /** 获取标签云数据 */
   async getTagCloud(limit: number = 50): Promise<Array<{ tagId: string; name: string; count: number; weight: number }>> {
     const counts = await this.getTagCounts();

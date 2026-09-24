@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { DomainGroup, DomainGroupViewOptions, Bookmark } from '../types';
-import { StorageService } from '../services/storage';
+import { domainGroupService } from '../services/domainGroupService';
 import { useBookmarkStore } from '../store';
 import { Globe, ChevronRight, Search, Filter, SortAsc, SortDesc, Repeat } from 'lucide-react';
 import { openBookmarkUrl } from '../utils/openBookmark';
@@ -29,7 +29,6 @@ export const DomainGroupList: React.FC<DomainGroupListProps> = ({
   const [groupBookmarks, setGroupBookmarks] = useState<Record<string, Bookmark[]>>({});
   const [replaceTarget, setReplaceTarget] = useState<DomainGroup | null>(null);
 
-  const storageService = StorageService.getInstance();
   const tags = useBookmarkStore(s => s.tags);
   const tagPathMap = useMemo(() => buildTagPathByIdMap(tags), [tags]);
 
@@ -47,7 +46,7 @@ export const DomainGroupList: React.FC<DomainGroupListProps> = ({
         searchQuery: searchQuery.trim() || undefined
       };
       
-      const domainGroups = await storageService.getDomainGroups(options);
+      const domainGroups = await domainGroupService.getDomainGroups(options);
       setGroups(domainGroups);
     } catch (error) {
       console.error('Failed to load domain groups:', error);
@@ -69,7 +68,7 @@ export const DomainGroupList: React.FC<DomainGroupListProps> = ({
       // 加载该域名下的书签
       if (!groupBookmarks[group.id]) {
         try {
-          const bookmarks = await storageService.getBookmarksByDomain(group.domain);
+          const bookmarks = await domainGroupService.getBookmarksByDomain(group.domain);
           setGroupBookmarks(prev => ({
             ...prev,
             [group.id]: bookmarks
@@ -103,7 +102,7 @@ export const DomainGroupList: React.FC<DomainGroupListProps> = ({
 
   const handleReplaceDomain = useCallback(async (newDomain: string) => {
     if (!replaceTarget) return;
-    const count = await storageService.replaceDomain(replaceTarget.domain, newDomain);
+    const count = await domainGroupService.replaceDomain(replaceTarget.domain, newDomain);
     setReplaceTarget(null);
     setExpandedGroups(prev => {
       const next = new Set(prev);

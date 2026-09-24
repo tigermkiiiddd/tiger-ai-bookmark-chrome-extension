@@ -267,6 +267,26 @@ export class CheckpointService {
     return { payload, stats: this.computeStats(payload) };
   }
 
+  /** 创建全量检查点并返回可下载的文件结构（v2 全量格式，同时存入扩展内检查点历史） */
+  async createCheckpointFile(): Promise<FullCheckpointFile> {
+    const meta = await this.create(undefined, 'manual');
+    const record = await this.get(meta.id);
+
+    const file: FullCheckpointFile = {
+      format: 'tigermark-full-checkpoint',
+      formatVersion: FULL_CHECKPOINT_FORMAT_VERSION,
+      meta,
+      payload: record?.payload ?? { idb: {}, localStorage: {} },
+    };
+    return file;
+  }
+
+  /** 从 v2 全量文件 / v1 旧检查点 / 纯导出格式恢复 */
+  async restoreCheckpointFile(data: unknown): Promise<void> {
+    const { payload } = this.normalizeToPayload(data);
+    await this.applyPayload(payload);
+  }
+
   private asArray(value: unknown): unknown[] {
     return Array.isArray(value) ? value : [];
   }

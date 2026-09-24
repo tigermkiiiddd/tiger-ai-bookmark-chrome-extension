@@ -1,9 +1,10 @@
 import { AIService } from '../../services/ai';
-import { StorageService } from '../../services/storage';
+import { bookmarkService } from '../../services/bookmark';
 import { screenshotService } from '../../services/screenshotService';
 import { mergeWithFilteredBookmarks } from '../actions/filterActions';
 import { tagService } from '../../services/tagService';
 import { bookmarkStorage } from '../../core/storage/bookmarks';
+import { categoryStorage } from '../../core/storage/categories';
 import { checkpointManager } from '../../utils/CheckpointManager';
 import { notificationManager } from '../../utils/NotificationManager';
 import { buildCategoryArchiveContext } from '../../utils/buildCategoryArchiveContext';
@@ -22,7 +23,6 @@ import {
 } from '../../utils/bookmarkArchive';
 
 const aiService = AIService.getInstance();
-const storageService = StorageService.getInstance();
 
 const MAX_CONCURRENT_ARCHIVE = 4;
 const CONCURRENT_STAGGER_MS = 500;
@@ -100,7 +100,7 @@ async function applyAICategoryFromAnalysis(
 ): Promise<string | undefined> {
   const categoryId = await resolveCategoryIdFromAnalysis(analysis);
   if (categoryId) {
-    const categories = await storageService.getCategories();
+    const categories = await categoryStorage.getAll();
     set({ categories });
   }
   return categoryId;
@@ -291,7 +291,7 @@ export function createAIArchiveSlice(
         if (pendingUpdates.size === 0) return;
         const updates = Array.from(pendingUpdates.entries()).map(([id, data]) => ({ id, data }));
         pendingUpdates.clear();
-        await storageService.batchUpdateBookmarks(updates);
+        await bookmarkService.batchUpdateBookmarks(updates);
       };
 
       let cachedContext: {
@@ -301,7 +301,7 @@ export function createAIArchiveSlice(
         existingTags: any[];
       } | undefined;
       try {
-        const categories = await storageService.getCategories();
+        const categories = await categoryStorage.getAll();
         const allBookmarks = await bookmarkStorage.getBookmarks();
         const categoryContext = buildCategoryArchiveContext({ categories, bookmarks: allBookmarks });
         const existingTags = await tagService.getAllTags();
@@ -554,8 +554,8 @@ export function createAIArchiveSlice(
 
         if (updates.categoryId !== undefined) {
           const [categories, categoryStats] = await Promise.all([
-            storageService.getCategories(),
-            storageService.getCategoryStats(),
+            categoryStorage.getAll(),
+            bookmarkStorage.getCategoryStats(),
           ]);
           set(mergeWithFilteredBookmarks(get(), {
             categories,

@@ -4,9 +4,11 @@
  */
 
 import { bookmarkStorage } from '../core/storage/bookmarks';
+import { categoryStorage } from '../core/storage/categories';
+import { graveyardStorage } from '../core/storage/graveyard';
 import { tagService } from './tagService';
 import { aiService } from './ai';
-import type { Bookmark, AddBookmarkData, UpdateBookmarkData, SearchQuery } from '../types';
+import type { Bookmark, AddBookmarkData, UpdateBookmarkData, SearchQuery, GraveyardEntry } from '../types';
 import { generateId } from '../constants';
 
 export class BookmarkService {
@@ -58,17 +60,47 @@ export class BookmarkService {
   }
 
   /**
-   * 删除书签
+   * 删除书签（先进回收站，保留标签/分类快照以便恢复）
    */
-  async deleteBookmark(id: string): Promise<void> {
+  async deleteBookmark(id: string, reason: GraveyardEntry['deletedReason'] = 'manual'): Promise<void> {
+    const bookmark = await bookmarkStorage.getBookmarkById(id);
+    if (bookmark) {
+      const [tags, categories] = await Promise.all([
+        tagService.getAllTags(),
+        categoryStorage.getAll(),
+      ]);
+      await graveyardStorage.bury(bookmark, { tags, categories, reason });
+    }
     await bookmarkStorage.deleteBookmark(id);
   }
 
   /**
-   * 批量删除书签
+   * 批量删除书签（先进回收站）
    */
-  async deleteBookmarks(ids: string[]): Promise<void> {
+  async deleteBookmarks(ids: string[], reason: GraveyardEntry['deletedReason'] = 'batch'): Promise<void> {
+    const bookmarks = await bookmarkStorage.getBookmarks();
+    const toBury = bookmarks.filter(b => ids.includes(b.id));
+    if (toBury.length > 0) {
+      const [tags, categories] = await Promise.all([
+        tagService.getAllTags(),
+        categoryStorage.getAll(),
+      ]);
+      await graveyardStorage.buryMany(toBury, { tags, categories, reason });
+    }
     await bookmarkStorage.batchDeleteBookmarks(ids);
+  }
+
+  /**
+   * 批量局部更新（读取-合并-整库写回，自动盖 updatedAt）
+   */
+  async batchUpdateBookmarks(updates: Array<{ id: string; data: Partial<Bookmark> }>): Promise<void> {
+    const bookmarks = await bookmarkStorage.getBookmarks();
+    const patchMap = new Map(updates.map(u => [u.id, u.data]));
+    const merged = bookmarks.map(b => {
+      const patch = patchMap.get(b.id);
+      return patch ? { ...b, ...patch, updatedAt: Date.now() } : b;
+    });
+    await bookmarkStorage.saveBatch(merged);
   }
 
   /**

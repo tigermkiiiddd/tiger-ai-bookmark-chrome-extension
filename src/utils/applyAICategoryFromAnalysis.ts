@@ -1,5 +1,5 @@
 import type { AIAnalysisResult } from '../types/index.js';
-import { StorageService } from '../services/storage.js';
+import { categoryService } from '../services/category.js';
 import { normalizeCategoryPath } from './categoryTreeBuilder.js';
 
 /**
@@ -11,8 +11,7 @@ export async function applyAICategoryFromAnalysis(
   const path = normalizeCategoryPath(analysis.category || '');
   if (!path) return undefined;
 
-  const storageService = StorageService.getInstance();
-  const category = await storageService.ensureCategoryPath(path);
+  const category = await categoryService.ensureCategoryPath(path);
 
   console.debug('🤖 分类决策:', {
     path,

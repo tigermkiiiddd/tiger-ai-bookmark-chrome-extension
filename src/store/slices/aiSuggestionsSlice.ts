@@ -1,13 +1,13 @@
 import { AIService } from '../../services/ai';
 import { screenshotService } from '../../services/screenshotService';
-import { StorageService } from '../../services/storage';
+import { categoryService } from '../../services/category';
 import { tagService } from '../../services/tagService';
 import { tagStorage } from '../../core/storage/tagStorage';
+import { categoryStorage } from '../../core/storage/categories';
 import { buildCategoryArchiveContext } from '../../utils/buildCategoryArchiveContext';
 import { resolveCategoryByName, normalizeCategoryPath } from '../../utils/categoryTreeBuilder';
 
 const aiService = AIService.getInstance();
-const storageService = StorageService.getInstance();
 
 export const aiSuggestionsInitialState = {
   tagSuggestions: [] as any[],
@@ -188,8 +188,8 @@ export function createAISuggestionsSlice(
         if (matched) {
           categoryId = matched.id;
         } else {
-          const category = await storageService.ensureCategoryPath(normalizedPath);
-          const categories = await storageService.getCategories();
+          const category = await categoryService.ensureCategoryPath(normalizedPath);
+          const categories = await categoryStorage.getAll();
           set({ categories });
           categoryId = category.id;
         }

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { DomainGroupStats as DomainGroupStatsType } from '../types';
-import { StorageService } from '../services/storage';
+import { domainGroupService } from '../services/domainGroupService';
 import { Globe, BookOpen, TrendingUp, BarChart3 } from 'lucide-react';
 
 interface DomainGroupStatsProps {
@@ -16,8 +16,6 @@ export const DomainGroupStats: React.FC<DomainGroupStatsProps> = ({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const storageService = StorageService.getInstance();
-
   useEffect(() => {
     loadStats();
   }, []);
@@ -26,7 +24,7 @@ export const DomainGroupStats: React.FC<DomainGroupStatsProps> = ({
     try {
       setLoading(true);
       setError(null);
-      const result = await storageService.getDomainGroupResult();
+      const result = await domainGroupService.getDomainGroupResult();
       setStats(result.stats);
     } catch (err) {
       console.error('Failed to load domain group stats:', err);

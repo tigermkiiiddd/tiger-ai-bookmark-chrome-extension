@@ -326,3 +326,7 @@ export class DomainGroupService {
     return this.getFaviconUrl(domain);
   }
 }
+
+// 模块级单例：组件直接使用，不再经过 StorageService 门面
+export const domainGroupService = new DomainGroupService();
+domainGroupService.startCacheAutoUpdate();

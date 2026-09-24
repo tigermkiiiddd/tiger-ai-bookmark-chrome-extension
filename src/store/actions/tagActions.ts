@@ -1,5 +1,4 @@
 import type { Tag } from '../../types/index';
-import type { StorageService } from '../../services/storage';
 import { tagService } from '../../services/tagService';
 import { tagStorage } from '../../core/storage/tagStorage';
 import { bookmarkStorage } from '../../core/storage/bookmarks';
@@ -8,13 +7,12 @@ import { preserveIdentities } from '../../utils/identityCache';
 
 export function createTagActions(
   set: (partial: any) => void,
-  get: () => any,
-  storageService: StorageService
+  get: () => any
 ) {
   return {
     loadTags: async () => {
       try {
-        const tags = await storageService.getTags();
+        const tags = await tagService.getAllTags();
         const stableTags = preserveIdentities(get().tags, tags);
         set(mergeWithFilteredBookmarks(get(), { tags: stableTags }));
       } catch (error) {
@@ -24,15 +22,13 @@ export function createTagActions(
 
     createTag: async (name: string, color?: string) => {
       try {
-        const tag: Tag = {
-          id: `tag_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-          name,
-          color: color || '#3B82F6',
-          createdAt: Date.now()
-        };
-        await storageService.addTag(tag);
+        const tag = await tagService.createTag(name, color);
         const state = get();
-        set(mergeWithFilteredBookmarks(get(), { tags: [...state.tags, tag] }));
+        // 服务端同名去重可能返回已存在的标签，此时不重复追加
+        const tags = state.tags.some((t: Tag) => t.id === tag.id)
+          ? state.tags
+          : [...state.tags, tag];
+        set(mergeWithFilteredBookmarks(get(), { tags }));
       } catch (error) {
         set({ error: error instanceof Error ? error.message : '添加标签失败' });
       }
@@ -40,14 +36,11 @@ export function createTagActions(
 
     updateTag: async (tagId: string, updates: Partial<Tag>) => {
       try {
+        const updated = await tagService.updateTag(tagId, updates);
+        if (!updated) throw new Error('标签不存在');
         const state = get();
-        const existingTag = state.tags.find((t: Tag) => t.id === tagId);
-        if (!existingTag) throw new Error('标签不存在');
-
-        const updatedTag = { ...existingTag, ...updates };
-        await storageService.addTag(updatedTag);
         set(mergeWithFilteredBookmarks(get(), {
-          tags: state.tags.map((t: Tag) => t.id === tagId ? updatedTag : t),
+          tags: state.tags.map((t: Tag) => t.id === tagId ? updated : t),
         }));
       } catch (error) {
         set({ error: error instanceof Error ? error.message : '更新标签失败' });
@@ -57,16 +50,28 @@ export function createTagActions(
 
     deleteTag: async (id: string) => {
       try {
-        await storageService.deleteTag(id);
+        // deleteMany 连同子孙标签一起删除，返回全部被删 id
+        const deletedIds = await tagStorage.deleteMany([id]);
+        const idSet = new Set(deletedIds);
+
         const state = get();
+        let changed = false;
         const updatedBookmarks = state.bookmarks.map((b: any) => {
-          if (!b.tagIds?.includes(id)) return b;
-          return { ...b, tagIds: b.tagIds.filter((tid: string) => tid !== id) };
+          const cleaned = (b.tagIds || []).filter((tid: string) => !idSet.has(tid));
+          if (cleaned.length !== (b.tagIds || []).length) {
+            changed = true;
+            return { ...b, tagIds: cleaned };
+          }
+          return b;
         });
+        if (changed) await bookmarkStorage.importBookmarks(updatedBookmarks);
+
         const updatedTagStats = { ...state.tagStats };
-        delete updatedTagStats[id];
+        for (const tid of idSet) {
+          delete updatedTagStats[tid];
+        }
         set(mergeWithFilteredBookmarks(get(), {
-          tags: state.tags.filter((tag: Tag) => tag.id !== id),
+          tags: state.tags.filter((tag: Tag) => !idSet.has(tag.id)),
           bookmarks: updatedBookmarks,
           tagStats: updatedTagStats,
         }));

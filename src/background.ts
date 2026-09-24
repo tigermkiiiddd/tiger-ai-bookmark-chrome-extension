@@ -18,7 +18,7 @@ import {
   startWatchingBookmarkTab
 } from './core/background/bookmarkTabRedirectWatcher.js';
 import { buildCategoryArchiveContext } from './utils/buildCategoryArchiveContext.js';
-import { StorageService } from './services/storage.js';
+import { categoryStorage } from './core/storage/categories.js';
 import { enrichBookmarkWithAI } from './utils/bookmarkAiEnrich.js';
 
 // ═══════════════════════════════════════════
@@ -826,8 +826,7 @@ async function analyzeContentWithAI(content: string, url: string, pageAnalysis?:
   const ai = AIService.getInstance();
   await ai.initialize(settings);
 
-  const storageService = StorageService.getInstance();
-  const categories = await storageService.getCategories();
+  const categories = await categoryStorage.getAll();
   const bookmarks = await bookmarkStorage.getBookmarks();
   const categoryContext = buildCategoryArchiveContext({ categories, bookmarks });
 

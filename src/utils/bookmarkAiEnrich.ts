@@ -4,7 +4,7 @@ import { AIService } from '../services/ai.js';
 import { extractPageContentForAI } from '../services/pageContentExtractionService.js';
 import { screenshotService } from '../services/screenshotService.js';
 import { tagService } from '../services/tagService.js';
-import { StorageService } from '../services/storage.js';
+import { categoryStorage } from '../core/storage/categories.js';
 import type { AIAnalysisResult, Bookmark, PageAnalysis } from '../types/index.js';
 import { applyAICategoryFromAnalysis } from './applyAICategoryFromAnalysis.js';
 import { buildCategoryArchiveContext } from './buildCategoryArchiveContext.js';
@@ -172,8 +172,7 @@ export async function enrichBookmarkWithAI(
         categoryContext = cachedContext.categoryContext;
         existingTags = cachedContext.existingTags;
       } else {
-        const storageService = StorageService.getInstance();
-        const categories = await storageService.getCategories();
+        const categories = await categoryStorage.getAll();
         const bookmarks = await bookmarkStorage.getBookmarks();
         categoryContext = buildCategoryArchiveContext({ categories, bookmarks });
         existingTags = await tagService.getAllTags();

@@ -1,5 +1,9 @@
-import { StorageService } from '../../services/storage';
+import { bookmarkService } from '../../services/bookmark';
+import { checkpointService } from '../../services/checkpointService';
 import { chromeStorage } from '../../core/storage/chrome';
+import { bookmarkStorage } from '../../core/storage/bookmarks';
+import { categoryStorage } from '../../core/storage/categories';
+import { settingsStorage } from '../../core/storage/settings';
 import { tagService } from '../../services/tagService';
 import { resolveCategoryByName } from '../../utils/categoryTreeBuilder';
 import {
@@ -10,8 +14,6 @@ import { generateId } from '../../constants/index';
 import { settingsInitialState } from './settingsSlice';
 import { mergeWithFilteredBookmarks } from '../actions/filterActions';
 import { preserveIdentities, bookmarkEquals } from '../../utils/identityCache';
-
-const storageService = StorageService.getInstance();
 
 export const bookmarkInitialState = {
   bookmarks: [] as any[],
@@ -33,10 +35,10 @@ export function createBookmarkSlice(
       }
       try {
         console.log('[store] loadBookmarks 开始读取...');
-        const bookmarks = await storageService.getBookmarks();
+        const bookmarks = await bookmarkStorage.getBookmarks();
         console.log('[store] loadBookmarks 读取到书签数:', bookmarks.length);
-        const tagStats = await storageService.getTagStats(bookmarks);
-        const categoryStats = await storageService.getCategoryStats(bookmarks);
+        const tagStats = await tagService.getTagStats(bookmarks);
+        const categoryStats = await bookmarkStorage.getCategoryStats(bookmarks);
 
         const stableBookmarks = preserveIdentities(get().bookmarks, bookmarks, bookmarkEquals);
 
@@ -108,7 +110,7 @@ export function createBookmarkSlice(
     addBookmark: async (bookmarkData: any) => {
       set({ isLoading: true, error: null });
       try {
-        const existingBookmark = await storageService.getBookmarkByUrl(bookmarkData.url);
+        const existingBookmark = await bookmarkStorage.getBookmarkByUrl(bookmarkData.url);
 
         if (existingBookmark) {
           const updates = {
@@ -122,14 +124,14 @@ export function createBookmarkSlice(
             updatedAt: Date.now()
           };
 
-          await storageService.updateBookmark(existingBookmark.id, updates);
+          await bookmarkStorage.updateBookmark(existingBookmark.id, updates);
 
           const state = get();
           const updatedBookmarks = state.bookmarks.map((bookmark: any) =>
             bookmark.id === existingBookmark.id ? { ...bookmark, ...updates } : bookmark
           );
 
-          const updatedCategoryStats = await storageService.getCategoryStats();
+          const updatedCategoryStats = await bookmarkStorage.getCategoryStats();
 
           set(mergeWithFilteredBookmarks(get(), {
             bookmarks: updatedBookmarks,
@@ -146,12 +148,12 @@ export function createBookmarkSlice(
             updatedAt: Date.now()
           };
 
-          await storageService.addBookmark(bookmark);
+          await bookmarkStorage.addBookmark(bookmark);
 
           const state = get();
           const updatedBookmarks = [...state.bookmarks, bookmark];
 
-          const updatedCategoryStats = await storageService.getCategoryStats();
+          const updatedCategoryStats = await bookmarkStorage.getCategoryStats();
 
           set(mergeWithFilteredBookmarks(get(), {
             bookmarks: updatedBookmarks,
@@ -171,7 +173,7 @@ export function createBookmarkSlice(
       if (updates.length === 0) return;
       set({ error: null });
       try {
-        await storageService.batchUpdateBookmarks(
+        await bookmarkService.batchUpdateBookmarks(
           updates.map(({ id, patch }) => ({ id, data: patch }))
         );
 
@@ -186,7 +188,7 @@ export function createBookmarkSlice(
 
         let updatedCategoryStats = state.categoryStats;
         if (updates.some(u => u.patch.categoryId !== undefined)) {
-          updatedCategoryStats = await storageService.getCategoryStats();
+          updatedCategoryStats = await bookmarkStorage.getCategoryStats();
         }
 
         set(mergeWithFilteredBookmarks(get(), {
@@ -205,13 +207,13 @@ export function createBookmarkSlice(
     deleteBookmark: async (id: string) => {
       set({ error: null });
       try {
-        await storageService.deleteBookmark(id);
+        await bookmarkService.deleteBookmark(id);
 
         const state = get();
         const updatedBookmarks = state.bookmarks.filter((bookmark: any) => bookmark.id !== id);
         const updatedSelectedBookmarks = state.selectedBookmarks.filter((selectedId: string) => selectedId !== id);
 
-        const updatedCategoryStats = await storageService.getCategoryStats();
+        const updatedCategoryStats = await bookmarkStorage.getCategoryStats();
 
         set(mergeWithFilteredBookmarks(get(), {
           bookmarks: updatedBookmarks,
@@ -226,12 +228,12 @@ export function createBookmarkSlice(
     batchDeleteBookmarks: async (ids: string[]) => {
       set({ isLoading: true, error: null });
       try {
-        await storageService.batchDeleteBookmarks(ids);
+        await bookmarkService.deleteBookmarks(ids);
 
         const state = get();
         const updatedBookmarks = state.bookmarks.filter((bookmark: any) => !ids.includes(bookmark.id));
 
-        const updatedCategoryStats = await storageService.getCategoryStats();
+        const updatedCategoryStats = await bookmarkStorage.getCategoryStats();
 
         set(mergeWithFilteredBookmarks(get(), {
           bookmarks: updatedBookmarks,
@@ -247,7 +249,10 @@ export function createBookmarkSlice(
     clearAllData: async () => {
       set({ isLoading: true, error: null });
       try {
-        await storageService.clearAllData();
+        await Promise.all([
+          chromeStorage.clear(),
+          chromeStorage.clear({ useSync: true }),
+        ]);
         set(mergeWithFilteredBookmarks(get(), {
           bookmarks: [],
           tags: [],
@@ -276,7 +281,7 @@ export function createBookmarkSlice(
           return 0;
         }
 
-        await storageService.batchUpdateBookmarks(
+        await bookmarkService.batchUpdateBookmarks(
           toReset.map((b: any) => ({
             id: b.id,
             data: clearBookmarkArchivedPatch(),
@@ -297,8 +302,13 @@ export function createBookmarkSlice(
 
     exportData: async () => {
       try {
-        const data = await storageService.exportData();
-        return JSON.stringify(data, null, 2);
+        const [bookmarks, tags, categories, settings] = await Promise.all([
+          bookmarkStorage.getBookmarks(),
+          tagService.getAllTags(),
+          categoryStorage.getAll(),
+          settingsStorage.getSettings(),
+        ]);
+        return JSON.stringify({ bookmarks, tags, categories, settings, exportDate: Date.now() }, null, 2);
       } catch (error) {
         set({ error: error instanceof Error ? error.message : '导出数据失败' });
         throw error;
@@ -309,7 +319,17 @@ export function createBookmarkSlice(
       set({ isLoading: true, error: null });
       try {
         const data = JSON.parse(jsonData);
-        await storageService.importData(data);
+
+        const updates: Record<string, unknown> = {};
+        if (data.bookmarks) updates.bookmarks = data.bookmarks;
+        if (data.tags) updates.tags = data.tags;
+        if (data.categories) updates.categories = data.categories;
+        if (Object.keys(updates).length > 0) {
+          await chromeStorage.set(updates);
+        }
+        if (data.settings) {
+          await settingsStorage.importSettings(data.settings);
+        }
 
         await Promise.all([
           get().loadBookmarks(),
@@ -326,7 +346,7 @@ export function createBookmarkSlice(
 
     createCheckpoint: async () => {
       try {
-        const data = await storageService.createCheckpoint();
+        const data = await checkpointService.createCheckpointFile();
         return JSON.stringify(data, null, 2);
       } catch (error) {
         set({ error: error instanceof Error ? error.message : '创建检查点失败' });
@@ -338,7 +358,7 @@ export function createBookmarkSlice(
       set({ isLoading: true, error: null });
       try {
         const data = JSON.parse(jsonData);
-        await storageService.restoreCheckpoint(data);
+        await checkpointService.restoreCheckpointFile(data);
 
         await Promise.all([
           get().loadBookmarks(),

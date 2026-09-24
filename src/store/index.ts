@@ -1,7 +1,6 @@
 import { create } from 'zustand';
 import { devtools, persist } from 'zustand/middleware';
 import type { Bookmark, Tag, Category, Settings, FilterOptions, AIAnalysisResult, BatchResult, TagSuggestion, CategorySuggestion, BookmarkSyncResult, ChromeBookmarkNode, SyncOptions } from '../types/index';
-import { StorageService } from '../services/storage';
 import { createCategoryActions } from './actions/categoryActions';
 import { createTagActions } from './actions/tagActions';
 import { createFilterActions } from './actions/filterActions';
@@ -254,8 +253,6 @@ interface BookmarkStore {
   clearError: () => void;
 }
 
-const storageService = StorageService.getInstance();
-
 export const useBookmarkStore = create<BookmarkStore>()(
   devtools(
     persist(
@@ -332,8 +329,8 @@ export const useBookmarkStore = create<BookmarkStore>()(
       ...createUISlice(set, get),
       ...createOrganizerSlice(set, get),
 
-      ...createCategoryActions(set, get, storageService),
-      ...createTagActions(set, get, storageService),
+      ...createCategoryActions(set, get),
+      ...createTagActions(set, get),
       ...createFilterActions(set, get),
     }),
     {

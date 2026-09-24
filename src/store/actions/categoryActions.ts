@@ -1,14 +1,14 @@
 import type { Category } from '../../types/index';
-import type { StorageService } from '../../services/storage';
-import { DEFAULT_CATEGORIES } from '../../constants/index';
+import { categoryStorage } from '../../core/storage/categories';
+import { bookmarkStorage } from '../../core/storage/bookmarks';
+import { categoryService } from '../../services/category';
 import { getDescendants } from '../../utils/categoryTreeBuilder';
 import { mergeWithFilteredBookmarks } from './filterActions';
 import { preserveIdentities } from '../../utils/identityCache';
 
 export function createCategoryActions(
   set: (partial: any) => void,
-  get: () => any,
-  storageService: StorageService
+  get: () => any
 ) {
   return {
     loadCategories: async () => {
@@ -18,27 +18,14 @@ export function createCategoryActions(
       }
 
       try {
-        let categories = await storageService.getCategories();
+        let categories = await categoryStorage.getAll();
         categories = categories.filter((c: Category) =>
           c && typeof c.id === 'string' && typeof c.name === 'string'
         );
 
         if (!categories || categories.length === 0) {
-          await Promise.all(
-            DEFAULT_CATEGORIES.map((defaultCat) => {
-              const category: Category = {
-                id: `category_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-                name: defaultCat.name,
-                color: defaultCat.color,
-                icon: defaultCat.icon,
-                parentId: null,
-                createdAt: Date.now(),
-                updatedAt: Date.now(),
-              };
-              return storageService.addCategory(category);
-            })
-          );
-          categories = await storageService.getCategories();
+          await categoryService.initializeDefaultCategories();
+          categories = await categoryStorage.getAll();
         }
 
         const stableCategories = preserveIdentities(get().categories, categories);
@@ -59,7 +46,7 @@ export function createCategoryActions(
           createdAt: Date.now(),
           updatedAt: Date.now(),
         };
-        await storageService.addCategory(category);
+        await categoryStorage.saveBatch([category]);
         const state = get();
         set(mergeWithFilteredBookmarks(get(), { categories: [...state.categories, category] }));
         return category.id;
@@ -80,7 +67,7 @@ export function createCategoryActions(
           createdAt: Date.now(),
           updatedAt: Date.now(),
         };
-        await storageService.addCategory(subCategory);
+        await categoryStorage.saveBatch([subCategory]);
         const state = get();
         set(mergeWithFilteredBookmarks(get(), { categories: [...state.categories, subCategory] }));
       } catch (error) {
@@ -91,9 +78,9 @@ export function createCategoryActions(
 
     updateCategory: async (categoryId: string, updates: Partial<Category>) => {
       try {
-        const updatedCategory = await storageService.updateCategory(categoryId, updates);
+        const updatedCategory = await categoryStorage.update(categoryId, updates);
         const state = get();
-        const updatedCategoryStats = await storageService.getCategoryStats();
+        const updatedCategoryStats = await bookmarkStorage.getCategoryStats();
         set(mergeWithFilteredBookmarks(get(), {
           categories: state.categories.map((c: Category) =>
             c.id === categoryId ? updatedCategory : c
@@ -119,7 +106,7 @@ export function createCategoryActions(
         }
       }
       try {
-        await storageService.updateCategory(categoryId, { parentId: newParentId });
+        await categoryStorage.update(categoryId, { parentId: newParentId });
         const state = get();
         set(mergeWithFilteredBookmarks(get(), {
           categories: state.categories.map((c: Category) =>
@@ -143,17 +130,15 @@ export function createCategoryActions(
           if (!confirm(confirmMessage)) return;
         }
 
+        // 服务端一次性删除子树并清理书签分类引用
+        await categoryService.deleteCategory(id);
+
         const idsToDelete = new Set([id, ...descendants.map((d: Category) => d.id)]);
         const updatedBookmarks = state.bookmarks.map((b: any) =>
           b.categoryId && idsToDelete.has(b.categoryId)
             ? { ...b, categoryId: undefined, updatedAt: Date.now() }
             : b
         );
-
-        await storageService.deleteCategory(id);
-        for (const child of descendants) {
-          await storageService.deleteCategory(child.id);
-        }
 
         set(mergeWithFilteredBookmarks(get(), {
           categories: state.categories.filter((c: Category) => !idsToDelete.has(c.id)),
