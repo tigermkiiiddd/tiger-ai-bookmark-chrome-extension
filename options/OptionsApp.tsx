@@ -32,6 +32,15 @@ const OptionsApp: React.FC = () => {
 
   useLibraryScopeSync();
 
+  const emitOptionsSnapshot = (trigger: 'init' | 'visibility') => {
+    const snapshot = useBookmarkStore.getState();
+    const tagIds = new Set(snapshot.tags.map(tag => tag.id));
+    const categoryIds = new Set(snapshot.categories.map(category => category.id));
+  };
+
+  useEffect(() => {
+  }, []);
+
   useEffect(() => {
     const initializeApp = async () => {
       try {
@@ -43,6 +52,7 @@ const OptionsApp: React.FC = () => {
           loadCategories()
         ]);
         endBatch();
+        emitOptionsSnapshot('init');
         await checkForRecovery();
       } catch (err) {
         endBatch();
@@ -73,9 +83,14 @@ const OptionsApp: React.FC = () => {
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void loadBookmarks({ silent: true });
-        void loadTags();
-        void loadCategories();
+        void (async () => {
+          await Promise.all([
+            loadBookmarks({ silent: true }),
+            loadTags(),
+            loadCategories(),
+          ]);
+          emitOptionsSnapshot('visibility');
+        })();
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);

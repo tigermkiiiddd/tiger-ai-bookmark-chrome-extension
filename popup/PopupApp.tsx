@@ -151,30 +151,32 @@ const PopupApp: React.FC = () => {
     }
   };
 
-  const bookmarkPayloadFromDraft = (draft: Bookmark) => ({
-    title: draft.title.trim(),
-    url: draft.url.trim(),
-    description: draft.description?.trim(),
-    tagIds: draft.tagIds || [],
-    categoryId: draft.categoryId || undefined,
-    notes: draft.notes?.trim() || undefined,
-    favicon: draft.favicon,
-    imagePreviewUrl: draft.imagePreviewUrl,
-    imagePreviewKind: draft.imagePreviewKind,
-    aiGenerated: draft.aiGenerated,
-    status:
-      state.isUpdateMode && state.existingBookmark
-        ? state.existingBookmark.status
-        : ('active' as const),
-    isArchived:
-      state.isUpdateMode && state.existingBookmark
-        ? state.existingBookmark.isArchived
-        : undefined,
-    archivedAt:
-      state.isUpdateMode && state.existingBookmark
-        ? state.existingBookmark.archivedAt
-        : undefined,
-  });
+  const bookmarkPayloadFromDraft = (draft: Bookmark) => {
+    return {
+      title: draft.title.trim(),
+      url: draft.url.trim(),
+      description: draft.description?.trim(),
+      tagIds: draft.tagIds || [],
+      categoryId: draft.categoryId || undefined,
+      notes: draft.notes?.trim() || undefined,
+      favicon: draft.favicon,
+      imagePreviewUrl: draft.imagePreviewUrl,
+      imagePreviewKind: draft.imagePreviewKind,
+      aiGenerated: draft.aiGenerated,
+      status:
+        state.isUpdateMode && state.existingBookmark
+          ? state.existingBookmark.status
+          : ('active' as const),
+      isArchived:
+        state.isUpdateMode && state.existingBookmark
+          ? state.existingBookmark.isArchived
+          : undefined,
+      archivedAt:
+        state.isUpdateMode && state.existingBookmark
+          ? state.existingBookmark.archivedAt
+          : undefined,
+    };
+  };
 
   /** 保存前：仅占位图或无图时再截整页 */
   const ensureDraftScreenshot = async (draft: Bookmark) => {
