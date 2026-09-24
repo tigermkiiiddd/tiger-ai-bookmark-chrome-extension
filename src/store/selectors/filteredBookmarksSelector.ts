@@ -1,13 +1,13 @@
 import { buildCategoryPathByIdMap, getCategoryPath, getCategoryFilterScopeIds } from '../../utils/categoryTreeBuilder';
 import { bookmarkMatchesStatusFilters } from '../../utils/statusFilter';
 import { buildTagPathByIdMap } from '../../utils/tagPath';
-import type { Bookmark, FilterOptions, Category, Tag } from '../../types';
+import type { Bookmark, FilterOptions, Category, Tag, BookmarkSortBy } from '../../types';
 
 export interface FilterInputs {
   bookmarks: Bookmark[];
   searchQuery: string;
   activeFilters: FilterOptions;
-  sortBy: 'createdAt' | 'updatedAt' | 'title' | 'category';
+  sortBy: BookmarkSortBy;
   sortOrder: 'asc' | 'desc';
   tags: Tag[];
   categories: Category[];
@@ -120,6 +120,7 @@ export function selectFilteredBookmarks(inputs: FilterInputs): Bookmark[] {
       case 'createdAt': result = a.createdAt - b.createdAt; break;
       case 'updatedAt': result = a.updatedAt - b.updatedAt; break;
       case 'title': result = a.title.localeCompare(b.title, 'zh-CN'); break;
+      case 'rating': result = (a.rating ?? 0) - (b.rating ?? 0); break;
       case 'category': {
         const pathA = inputs.categoryPathById?.get(a.categoryId || '') ?? getCategoryPath(a.categoryId, inputs.categories);
         const pathB = inputs.categoryPathById?.get(b.categoryId || '') ?? getCategoryPath(b.categoryId, inputs.categories);

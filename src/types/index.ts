@@ -445,6 +445,9 @@ export interface ArchiveError {
   retryCount: number;
 }
 
+// 列表排序维度
+export type BookmarkSortBy = 'createdAt' | 'updatedAt' | 'title' | 'category' | 'rating';
+
 // 过滤器选项类型
 export interface FilterOptions {
   tags?: string[];

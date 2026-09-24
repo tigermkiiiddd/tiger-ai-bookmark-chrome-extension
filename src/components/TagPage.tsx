@@ -3,14 +3,19 @@ import { useParams, Link } from 'react-router-dom';
 import { usePageState } from '../hooks/usePageState';
 import { ArrowLeft, Tag } from 'lucide-react';
 import { useBookmarkStore } from '../store/index';
+import { computeFilteredBookmarks } from '../store/selectors/filteredBookmarksSelector';
 import { formatTagPath } from '../utils/tagPath';
 import PaginatedBookmarkList from './common/PaginatedBookmarkList';
+import SortControls from './common/SortControls';
 
 const TagPage: React.FC = () => {
   usePageState();
   const { tagName } = useParams<{ tagName: string }>();
   const bookmarks = useBookmarkStore(s => s.bookmarks);
   const tags = useBookmarkStore(s => s.tags);
+  const categories = useBookmarkStore(s => s.categories);
+  const sortBy = useBookmarkStore(s => s.sortBy);
+  const sortOrder = useBookmarkStore(s => s.sortOrder);
 
   const decodedTagName = decodeURIComponent(tagName || '');
   const targetTag = useMemo(
@@ -23,6 +28,18 @@ const TagPage: React.FC = () => {
       ? bookmarks.filter(bookmark => bookmark.tagIds?.includes(targetTagId))
       : []),
     [bookmarks, targetTagId]
+  );
+  const sortedTagBookmarks = useMemo(
+    () => computeFilteredBookmarks({
+      bookmarks: tagBookmarks,
+      searchQuery: '',
+      activeFilters: {},
+      sortBy,
+      sortOrder,
+      tags,
+      categories,
+    }),
+    [tagBookmarks, sortBy, sortOrder, tags, categories]
   );
 
   const displayTitle = useMemo(() => {
@@ -57,6 +74,11 @@ const TagPage: React.FC = () => {
         </div>
       </div>
 
+      {/* Sort controls */}
+      <div className="mb-3 flex items-center py-2 border-b border-gray-200 dark:border-gray-700">
+        <SortControls />
+      </div>
+
       {/* Bookmarks */}
       {tagBookmarks.length === 0 ? (
         <div className="text-center py-12">
@@ -71,7 +93,7 @@ const TagPage: React.FC = () => {
           </p>
         </div>
       ) : (
-        <PaginatedBookmarkList bookmarks={tagBookmarks} />
+        <PaginatedBookmarkList bookmarks={sortedTagBookmarks} />
       )}
     </div>
   );

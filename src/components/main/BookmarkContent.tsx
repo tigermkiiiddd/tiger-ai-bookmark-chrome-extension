@@ -1,8 +1,9 @@
 import React, { useMemo, useRef, useCallback, useEffect } from 'react';
-import { Sparkles, Grid, List, Globe, ArrowUp, ArrowDown } from 'lucide-react';
+import { Sparkles, Grid, List, Globe } from 'lucide-react';
 import { useBookmarkStore } from '../../store';
 import BookmarkCard from '../BookmarkCard';
 import BookmarkListItem from '../BookmarkListItem';
+import SortControls from '../common/SortControls';
 import { DomainGroupList } from '../DomainGroupList';
 import { DomainGroupStats } from '../DomainGroupStats';
 import { buildTagPathByIdMap, getFlatTagDisplayNames } from '../../utils/tagPath';
@@ -15,13 +16,6 @@ interface BookmarkContentProps {
   onListAreaContextMenu: (e: React.MouseEvent) => void;
 }
 
-const SORT_OPTIONS: { value: 'createdAt' | 'updatedAt' | 'title' | 'category'; label: string }[] = [
-  { value: 'createdAt', label: '创建时间' },
-  { value: 'updatedAt', label: '更新时间' },
-  { value: 'title', label: '标题' },
-  { value: 'category', label: '分类' },
-];
-
 const BookmarkContent: React.FC<BookmarkContentProps> = ({
   filteredBookmarks,
   onBookmarkContextMenu,
@@ -30,10 +24,6 @@ const BookmarkContent: React.FC<BookmarkContentProps> = ({
   const bookmarksCount = useBookmarkStore(s => s.bookmarks.length);
   const currentView = useBookmarkStore(s => s.currentView);
   const setCurrentView = useBookmarkStore(s => s.setCurrentView);
-  const sortBy = useBookmarkStore(s => s.sortBy);
-  const sortOrder = useBookmarkStore(s => s.sortOrder);
-  const setSortBy = useBookmarkStore(s => s.setSortBy);
-  const setSortOrder = useBookmarkStore(s => s.setSortOrder);
 
   const selectedBookmarks = useBookmarkStore(s => s.selectedBookmarks);
   const setSelectedBookmarks = useBookmarkStore(s => s.setSelectedBookmarks);
@@ -119,10 +109,6 @@ const BookmarkContent: React.FC<BookmarkContentProps> = ({
     const selectedSet = new Set(selectedBookmarks);
     setSelectedBookmarks(selectableIds.filter(id => !selectedSet.has(id)));
   }, [selectableIds, selectedBookmarks, setSelectedBookmarks]);
-
-  const handleSortOrderToggle = () => {
-    setSortOrder(sortOrder === 'desc' ? 'asc' : 'desc');
-  };
 
   const isActiveView = (view: 'grid' | 'list' | 'domain') => currentView === view;
 
@@ -219,32 +205,7 @@ const BookmarkContent: React.FC<BookmarkContentProps> = ({
           {/* Toolbar: view toggle + sort controls */}
       <div className="mb-3 flex flex-wrap items-center gap-3 px-1 py-2 border-b border-gray-200 dark:border-gray-700">
         <ViewToggle />
-
-        {/* Sort controls */}
-        <div className="flex items-center gap-1.5 ml-auto">
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-            className="text-sm bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-md px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary cursor-pointer"
-          >
-            {SORT_OPTIONS.map(opt => (
-              <option key={opt.value} value={opt.value}>{opt.label}</option>
-            ))}
-          </select>
-          <button
-            type="button"
-            onClick={handleSortOrderToggle}
-            className="flex items-center gap-1 px-2 py-1.5 text-sm text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white border border-gray-300 dark:border-gray-600 rounded-md transition-colors"
-            title={sortOrder === 'desc' ? '降序' : '升序'}
-          >
-            {sortOrder === 'desc' ? (
-              <ArrowDown className="w-3.5 h-3.5" />
-            ) : (
-              <ArrowUp className="w-3.5 h-3.5" />
-            )}
-            <span className="hidden sm:inline">{sortOrder === 'desc' ? '降序' : '升序'}</span>
-          </button>
-        </div>
+        <SortControls />
       </div>
 
       {/* Selection toolbar */}

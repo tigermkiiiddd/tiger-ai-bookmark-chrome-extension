@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { devtools, persist } from 'zustand/middleware';
-import type { Bookmark, Tag, Category, Settings, FilterOptions, AIAnalysisResult, BatchResult, TagSuggestion, CategorySuggestion, BookmarkSyncResult, ChromeBookmarkNode, SyncOptions } from '../types/index';
+import type { Bookmark, Tag, Category, Settings, FilterOptions, AIAnalysisResult, BatchResult, TagSuggestion, CategorySuggestion, BookmarkSyncResult, ChromeBookmarkNode, SyncOptions, BookmarkSortBy } from '../types/index';
 import { createCategoryActions } from './actions/categoryActions';
 import { createTagActions } from './actions/tagActions';
 import { createFilterActions } from './actions/filterActions';
@@ -44,7 +44,7 @@ interface BookmarkStore {
   activeFilters: FilterOptions;
   selectedBookmarks: string[];
   currentView: 'grid' | 'list' | 'domain';
-  sortBy: 'createdAt' | 'category' | 'title' | 'updatedAt';
+  sortBy: BookmarkSortBy;
   sortOrder: 'asc' | 'desc';
   expandedCategories: string[];
 
@@ -228,7 +228,7 @@ interface BookmarkStore {
   clearSelection: () => void;
 
   setCurrentView: (view: 'grid' | 'list' | 'domain') => void;
-  setSortBy: (sortBy: 'createdAt' | 'category' | 'title' | 'updatedAt') => void;
+  setSortBy: (sortBy: BookmarkSortBy) => void;
   setSortOrder: (order: 'asc' | 'desc') => void;
 
   openEditModal: (bookmark: Bookmark) => void;

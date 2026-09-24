@@ -84,6 +84,9 @@ export const TagDetailPanel: React.FC<TagDetailPanelProps> = ({
                 className="flex items-center gap-2 px-2 py-1 text-xs text-gray-600 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-800 rounded group"
               >
                 <span className="truncate flex-1">{b.title || b.url}</span>
+                {b.rating ? (
+                  <span className="shrink-0 text-amber-500" title={`${b.rating} 星`}>★{b.rating}</span>
+                ) : null}
                 <ExternalLink className="w-3 h-3 opacity-0 group-hover:opacity-60 shrink-0" />
               </a>
             ))}

@@ -1,4 +1,4 @@
-import type { FilterOptions } from '../../types/index';
+import type { FilterOptions, BookmarkSortBy } from '../../types/index';
 import { computeFilteredBookmarks, type FilterStateSlice } from '../selectors/filteredBookmarksSelector';
 
 const FILTER_INPUT_KEYS = new Set([
@@ -119,7 +119,7 @@ export function createFilterActions(
       set({ currentView: view });
     },
 
-    setSortBy: (sortBy: 'createdAt' | 'category' | 'title' | 'updatedAt') => {
+    setSortBy: (sortBy: BookmarkSortBy) => {
       setWithFilter({ sortBy });
     },
 

@@ -65,7 +65,11 @@ export function useTagWorkbenchState() {
   }, [selectedTagId, tags]);
   const selectedBookmarks = useMemo(() => {
     if (!selectedTagId) return [];
-    return bookmarks.filter(bookmark => bookmark.tagIds?.includes(selectedTagId)).slice(0, 8);
+    // 评分高的排前面（未评分按 0），截断前先排，保证预览里是分数最高的一批
+    return bookmarks
+      .filter(bookmark => bookmark.tagIds?.includes(selectedTagId))
+      .sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0))
+      .slice(0, 8);
   }, [bookmarks, selectedTagId]);
 
   const handleTagSelect = useCallback((tagId: string) => {
