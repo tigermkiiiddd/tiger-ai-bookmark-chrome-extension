@@ -92,7 +92,7 @@ const ORGANIZER_TOOLS = [
           tagPaths: { type: 'array', items: { type: 'string' }, description: '多个标签完整路径；配合 tagMatch 决定组合方式' },
           tagMatch: { type: 'string', enum: ['all', 'any'], description: 'tagPaths 的组合方式：all=同时具有所有标签，any=具有任一标签。默认 any；要求"同时有 A 和 B"时必须显式传 all' },
           status: { type: 'string', enum: ['active', 'dead'], description: '按状态过滤' },
-          minRating: { type: 'number', description: '只看评分 ≥ 该值的书签（1-5）' },
+          minRating: { type: 'number', description: '只看评分 ≥ 该值的书签（0-5，支持 0.5）' },
           includeArchived: { type: 'boolean', description: '是否包含已归档，默认 false' },
           offset: { type: 'number', description: '起始位置（从 0 开始），默认 0' },
           limit: { type: 'number', description: '每页条数，默认 20，最大 50' },
@@ -206,13 +206,13 @@ const ORGANIZER_TOOLS = [
     type: 'function' as const,
     function: {
       name: 'set_bookmark_ratings',
-      description: `批量设置书签评分（最多 ${MAX_BATCH} 个/次）。rating 为 1-5 星；0 表示清除评分。`,
+      description: `批量设置书签评分（最多 ${MAX_BATCH} 个/次）。rating 为 0-5，支持 0.5 半星（如 4.5）；0 表示清除评分。`,
       parameters: {
         type: 'object',
         properties: {
           bookmarkIds: { type: 'array', items: { type: 'string' }, description: '书签 id 列表' },
           urls: { type: 'array', items: { type: 'string' }, description: '书签 url 列表' },
-          rating: { type: 'number', description: '评分：1-5 星，0=清除评分' },
+          rating: { type: 'number', description: '评分：0-5，支持 0.5 半星；0=清除评分' },
         },
         required: ['rating'],
       },
@@ -301,7 +301,7 @@ const TOOL_SUMMARY_OVERRIDES: Record<string, string> = {
   find_structure_overlap: '查找分类/标签命名相同或包含的组（结构性冗余，如 "Unity教程" vs "unity教程"），用于合并同义结构（滑动窗口 offset/limit）',
   move_bookmarks_to_category: '批量移动书签到已存在的分类（categoryPath 必须已存在，否则先用 create_category）',
   add_tags_to_bookmarks: '批量给书签加标签（tagPaths 支持 "a/b/c"，不存在的会自动创建）',
-  set_bookmark_ratings: '批量设置书签评分（rating 1-5 星，0=清除评分）',
+  set_bookmark_ratings: '批量设置书签评分（rating 0-5，支持 0.5 半星；0=清除评分）',
   merge_categories: '把一个分类合并进另一个（源分类不能有子分类；不支持自动撤销）',
   delete_bookmarks: '删除书签（最多 20 个/次；仅当用户明确要求删除时才用）',
   get_tag_details: '批量获取标签详情（参数用标签完整路径列表）',
@@ -759,7 +759,8 @@ export async function executeOrganizerTool(
       if (bookmarks.length === 0) return '未找到对应书签，请先用 list_bookmarks 确认';
       if (bookmarks.length > MAX_BATCH) return `一次最多处理 ${MAX_BATCH} 个，当前 ${bookmarks.length} 个，请分批调用`;
       const rating = Number(args.rating);
-      if (!Number.isInteger(rating) || rating < 0 || rating > 5) return 'rating 必须是 0-5 的整数（0=清除评分）';
+      // 评分体系为半星制（StarRating 0.5 步进）：只接受 0-5 内 0.5 的整数倍
+      if (!Number.isInteger(rating * 2) || rating < 0 || rating > 5) return 'rating 必须是 0-5 内 0.5 的整数倍（如 4.5；0=清除评分）';
 
       const items = bookmarks.map((b) => ({ id: b.id, oldRating: b.rating ?? null }));
       await state.updateBookmarksBatch(
@@ -1030,6 +1031,37 @@ function isAbortError(e: unknown): boolean {
 // 当前循环的中止控制器（模块级，非持久化；stopOrganizerProcessing 通过它中断循环）
 let activeOrganizerAbort: AbortController | null = null;
 
+// 思考内容保留上限（字符）：超过即截断，避免思考型模型把一整轮输出耗在推理上
+const REASONING_KEEP_CHARS = 8192;
+
+// 思考过长时注入的纠偏提示（借用 user 身份发送，API 不允许新角色）
+const OVERTHINK_HINT =
+  '上一轮你只输出了思考，没有正文也没有工具调用，且思考因过长已被截断。请勿过度思考：大幅精简推理过程，直接给出简洁正文或调用工具推进任务。';
+
+/** 截断过长思考文本，并在断点按栈补全未闭合括号，保证截断后文本括号闭合 */
+function truncateReasoning(text: string, keep: number): string {
+  if (text.length <= keep) return text;
+  const cut = text.slice(0, keep);
+  const openToClose: Record<string, string> = {
+    '(': ')',
+    '（': '）',
+    '[': ']',
+    '【': '】',
+    '{': '}',
+    '「': '」',
+    '『': '』',
+    '《': '》',
+  };
+  const closeToOpen: Record<string, string> = {};
+  for (const [o, c] of Object.entries(openToClose)) closeToOpen[c] = o;
+  const stack: string[] = [];
+  for (const ch of cut) {
+    if (openToClose[ch]) stack.push(openToClose[ch]);
+    else if (closeToOpen[ch] && stack[stack.length - 1] === ch) stack.pop();
+  }
+  return cut.trimEnd() + ' …' + stack.reverse().join('');
+}
+
 // ─── ReAct 循环 ───
 
 type SessionPatcher = (patch: Partial<OrganizerSession>) => void;
@@ -1137,15 +1169,45 @@ async function runOrganizerLoop(
       }
 
       const rawContent = response.content || '';
-      // 思考型模型可能把输出预算耗在推理上：正文为空且无工具调用时循环直接结束，
-      // 面板上表现为"无声停止"，这里给一条可见占位说明原因
       const emptyReply = rawContent.trim() === '' && response.toolCalls.length === 0;
+      // 思考过长：模型把一整轮输出耗在推理上导致正文为空。截断思考（断点补全括号）、
+      // 借用 user 身份注入纠偏提示（API 不接受新角色），然后继续循环而不是停止；
+      // 连思考都没有的纯空响应仍视为异常，保留占位并结束循环
+      if (emptyReply && response.reasoningContent) {
+        const truncated = truncateReasoning(response.reasoningContent, REASONING_KEEP_CHARS);
+        console.warn(
+          `[Organizer] 第 ${i + 1} 轮仅输出思考且过长（${response.reasoningContent.length} 字符），已截断并注入纠偏提示，循环继续`
+        );
+        const note = '（本轮仅输出思考且过长，思考内容已截断，循环继续）';
+        const hintContent = `【系统提示】${OVERTHINK_HINT}`;
+        currentMessages = [
+          ...currentMessages,
+          {
+            id: `assistant_${Date.now()}_${i}`,
+            role: 'assistant',
+            content: note,
+            reasoningContent: truncated,
+            timestamp: Date.now(),
+          },
+          {
+            id: `hint_${Date.now()}_${i}`,
+            role: 'user',
+            content: hintContent,
+            timestamp: Date.now(),
+          },
+        ];
+        patchSession({ messages: currentMessages });
+        chatMessages.push(
+          { role: 'assistant', content: note, reasoning_content: truncated },
+          { role: 'user', content: hintContent }
+        );
+        continue;
+      }
+      // 正文为空且无思考、无工具调用：真异常，循环结束并给可见占位说明原因
       const assistantMsg: AgentMessage = {
         id: `assistant_${Date.now()}_${i}`,
         role: 'assistant',
-        content: emptyReply
-          ? `（模型本轮未返回正文${response.reasoningContent ? '，仅有思考内容' : ''}，循环结束。可回复"继续"重试。）`
-          : rawContent,
+        content: emptyReply ? '（模型本轮未返回正文，循环结束。可回复"继续"重试。）' : rawContent,
         toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
         reasoningContent: response.reasoningContent,
         timestamp: Date.now(),
