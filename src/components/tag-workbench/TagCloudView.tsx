@@ -38,13 +38,6 @@ interface HoverState {
   y: number;
 }
 
-interface ToggleMarker {
-  nodeId: string;
-  x: number;
-  y: number;
-  collapsed: boolean;
-}
-
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 const MIN_NODE_RADIUS = 16;
 const MAX_NODE_RADIUS = 54;
@@ -60,6 +53,8 @@ const TREE_RADIUS_PER_NODE = 3;
 const CHILD_SPIRAL_STEP = 30;
 const CHILD_DEPTH_GAP = 36;
 const MIN_SIBLING_CLEARANCE = 36;
+// 命中检测空间网格的 cell 边长：须大于最大节点直径（2×MAX_NODE_RADIUS），3x3 邻域查询即可覆盖
+const HIT_GRID_CELL = 160;
 
 // ──────────────────────────────────────
 // 数据计算
@@ -72,6 +67,7 @@ function buildInflatedCounts(
 ): Map<string, number> {
   const result = new Map<string, number>();
   const childMap = new Map<string, Tag[]>();
+  const tagIds = new Set(tags.map(t => t.id));
   for (const t of tags) {
     if (t.parentId) {
       const arr = childMap.get(t.parentId) || [];
@@ -91,7 +87,7 @@ function buildInflatedCounts(
   }
 
   for (const t of tags) {
-    if (!t.parentId || !tags.some(p => p.id === t.parentId)) {
+    if (!t.parentId || !tagIds.has(t.parentId)) {
       accumulate(t.id);
     }
   }
@@ -150,19 +146,28 @@ function createNodesAndLinks(
 
   if (filtered.length === 0) return { nodes: [], links: [] };
 
-  // 标记哪些节点因折叠被排除
+  // 标记哪些节点因折叠被排除：先建 filtered 的子节点索引，再用栈遍历子孙，避免对每个折叠节点全表扫描
+  const filteredChildMap = new Map<string, string[]>();
+  for (const t of filtered) {
+    if (t.parentId) {
+      const arr = filteredChildMap.get(t.parentId);
+      if (arr) arr.push(t.id);
+      else filteredChildMap.set(t.parentId, [t.id]);
+    }
+  }
   const excluded = new Set<string>();
+  const descendantStack: string[] = [];
   for (const cid of collapsedIds) {
-    // 排除该节点的所有子孙
-    function markDescendants(id: string) {
-      for (const t of filtered) {
-        if (t.parentId === id) {
-          excluded.add(t.id);
-          markDescendants(t.id);
+    descendantStack.push(cid);
+    while (descendantStack.length > 0) {
+      const id = descendantStack.pop()!;
+      for (const childId of filteredChildMap.get(id) || []) {
+        if (!excluded.has(childId)) {
+          excluded.add(childId);
+          descendantStack.push(childId);
         }
       }
     }
-    markDescendants(cid);
   }
 
   const visible = filtered.filter(t => !excluded.has(t.id));
@@ -467,19 +472,34 @@ function createNodesAndLinks(
 // 渲染
 // ──────────────────────────────────────
 
+// fitText 结果只取决于 (字体, 最大宽度, 文本)，measureText 很贵，做模块级缓存
+const fitTextCache = new Map<string, string>();
+
 function fitText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number) {
-  if (ctx.measureText(text).width <= maxWidth) return text;
-  let end = text.length;
-  while (end > 1 && ctx.measureText(`${text.slice(0, end)}...`).width > maxWidth) {
-    end -= 1;
+  const key = `${ctx.font}|${Math.round(maxWidth)}|${text}`;
+  const cached = fitTextCache.get(key);
+  if (cached !== undefined) return cached;
+
+  let result = text;
+  if (ctx.measureText(text).width > maxWidth) {
+    let end = text.length;
+    while (end > 1 && ctx.measureText(`${text.slice(0, end)}...`).width > maxWidth) {
+      end -= 1;
+    }
+    result = `${text.slice(0, Math.max(1, end))}...`;
   }
-  return `${text.slice(0, Math.max(1, end))}...`;
+
+  if (fitTextCache.size > 4000) fitTextCache.clear();
+  fitTextCache.set(key, result);
+  return result;
 }
 
 function draw(
   ctx: CanvasRenderingContext2D,
   nodes: CloudNode[],
-  toggleMarkers: ToggleMarker[],
+  idToNode: Map<string, CloudNode>,
+  markerNodes: CloudNode[],
+  collapsedIds: Set<string>,
   width: number,
   height: number,
   selectedTagId: string | null,
@@ -523,13 +543,12 @@ function draw(
 
   // ── 连线（批处理） ──
   if (lodEdges && visibleNodes.length > 0) {
-    const nodeMap = new Map(visibleNodes.map(n => [n.id, n]));
     ctx.beginPath();
     for (const node of visibleNodes) {
       if (!node.parentId) continue;
       if (visibleNodes.length > 1600 && zoom < 0.22 && node.depth > 2) continue;
       if (visibleNodes.length > 900 && zoom < 0.16 && node.weight < 0.08) continue;
-      const parent = nodeMap.get(node.parentId);
+      const parent = idToNode.get(node.parentId);
       if (!parent) continue;
       ctx.moveTo(parent.x, parent.y);
       ctx.lineTo(node.x, node.y);
@@ -638,17 +657,17 @@ function draw(
     }
   }
 
-  // ── +/- 标记 ──
+  // ── +/- 标记（位置从节点动态推导，不在 tick 里重建数组） ──
   if (zoom >= 0.25) {
     const toggleRadius = TOGGLE_RADIUS / zoom;
-    for (const tm of toggleMarkers) {
-      const tmNode = nodeMapGet(visibleNodes, tm.nodeId);
-      if (!tmNode) continue;
+    for (const tmNode of markerNodes) {
       if (tmNode.x + tmNode.radius < vMinX || tmNode.x - tmNode.radius > vMaxX ||
           tmNode.y + tmNode.radius < vMinY || tmNode.y - tmNode.radius > vMaxY) continue;
 
+      const tmx = tmNode.x + tmNode.radius + TOGGLE_RADIUS + 2;
+      const tmy = tmNode.y;
       ctx.beginPath();
-      ctx.arc(tm.x, tm.y, toggleRadius, 0, Math.PI * 2);
+      ctx.arc(tmx, tmy, toggleRadius, 0, Math.PI * 2);
       ctx.fillStyle = isDarkMode ? 'rgba(31, 41, 55, 0.9)' : 'rgba(255, 255, 255, 0.95)';
       ctx.strokeStyle = isDarkMode ? '#4b5563' : '#94a3b8';
       ctx.lineWidth = 1.5 / zoom;
@@ -659,17 +678,11 @@ function draw(
       ctx.font = `bold ${Math.max(10, 12 / zoom)}px system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(tm.collapsed ? '+' : '−', tm.x, tm.y + 0.5 / zoom);
+      ctx.fillText(collapsedIds.has(tmNode.id) ? '+' : '−', tmx, tmy + 0.5 / zoom);
     }
   }
 
   ctx.restore();
-}
-
-// 轻量 nodeMap 查询（避免每次重建 Map）
-function nodeMapGet(nodes: CloudNode[], id: string): CloudNode | undefined {
-  for (const n of nodes) { if (n.id === id) return n; }
-  return undefined;
 }
 
 // ──────────────────────────────────────
@@ -687,10 +700,16 @@ export const TagCloudView: React.FC<TagCloudViewProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const nodesRef = useRef<CloudNode[]>([]);
+  const nodeIdMapRef = useRef<Map<string, CloudNode>>(new Map());
+  const markerNodesRef = useRef<CloudNode[]>([]);
   const dimensionsRef = useRef({ width: 800, height: 600 });
   const hoverIdRef = useRef<string | null>(null);
   const selectedTagIdRef = useRef(selectedTagId);
-  const toggleMarkersRef = useRef<ToggleMarker[]>([]);
+  const collapsedIdsRef = useRef<Set<string>>(new Set());
+
+  // 命中检测空间网格：节点移动后标脏，静止时复用
+  const hitGridRef = useRef<Map<string, Array<{ node: CloudNode; idx: number }>> | null>(null);
+  const hitGridDirtyRef = useRef(true);
 
   // 视口
   const panRef = useRef({ x: 0, y: 0 });
@@ -718,6 +737,7 @@ export const TagCloudView: React.FC<TagCloudViewProps> = ({
   const canvasSizeRef = useRef({ width: 800, height: 600, dpr: 1 });
 
   useEffect(() => { selectedTagIdRef.current = selectedTagId; }, [selectedTagId]);
+  useEffect(() => { collapsedIdsRef.current = collapsedIds; }, [collapsedIds]);
 
   // resize
   useEffect(() => {
@@ -759,7 +779,9 @@ export const TagCloudView: React.FC<TagCloudViewProps> = ({
     draw(
       ctx,
       nodesRef.current,
-      toggleMarkersRef.current,
+      nodeIdMapRef.current,
+      markerNodesRef.current,
+      collapsedIdsRef.current,
       width,
       height,
       selectedTagIdRef.current,
@@ -849,19 +871,8 @@ export const TagCloudView: React.FC<TagCloudViewProps> = ({
       .alphaMin(0.018)
       .velocityDecay(n > 900 ? 0.6 : 0.44)
       .on('tick', () => {
-        // 计算 +/- 标记位置（节点边缘）
-        const markers: ToggleMarker[] = [];
-        for (const nd of nodesRef.current) {
-          if (nd.childCount > 0) {
-            markers.push({
-              nodeId: nd.id,
-              x: nd.x + nd.radius + TOGGLE_RADIUS + 2,
-              y: nd.y,
-              collapsed: collapsedIds.has(nd.id),
-            });
-          }
-        }
-        toggleMarkersRef.current = markers;
+        // 节点位置在变，命中网格失效；+/- 标记位置由 draw 从节点动态推导
+        hitGridDirtyRef.current = true;
         renderFrame();
       })
       .on('end', () => {
@@ -872,37 +883,43 @@ export const TagCloudView: React.FC<TagCloudViewProps> = ({
     sim.stop();
     // 大图不能在扩展页面主线程同步跑几百 tick，否则整个插件会卡住。
     sim.tick(n > 1800 ? 12 : n > 900 ? 24 : n > 450 ? 54 : 90);
+    hitGridDirtyRef.current = true;
 
-    const markers: ToggleMarker[] = [];
-    for (const nd of nodesRef.current) {
-      if (nd.childCount > 0) {
-        markers.push({
-          nodeId: nd.id,
-          x: nd.x + nd.radius + TOGGLE_RADIUS + 2,
-          y: nd.y,
-          collapsed: collapsedIds.has(nd.id),
-        });
-      }
-    }
-    toggleMarkersRef.current = markers;
     simRef.current = sim;
     renderFrame();
-  }, [collapsedIds, renderFrame]);
+  }, [renderFrame]);
 
   // ── 数据变化时重建 ──
+  const searchQueryRef = useRef(searchQuery);
   useEffect(() => {
-    const graph = createNodesAndLinks(tags, tagCounts, tagPathMap, searchQuery, collapsedIds);
-    nodesRef.current = graph.nodes;
-    initialFitDoneRef.current = false; // 让 canvasSizeRef effect 重新 fitToView
+    // 搜索时每个键入字符都全量重排 + 重模拟太贵，防抖 150ms；其余依赖（数据/折叠）立即生效
+    const queryChanged = searchQueryRef.current !== searchQuery;
+    searchQueryRef.current = searchQuery;
 
-    if (graph.nodes.length > 0) {
-      buildSimulation(graph.nodes, graph.links);
-      fitToView(); // 从 DOM 读尺寸，确保居中
-    } else {
-      simRef.current?.stop();
-      renderFrame();
+    const rebuild = () => {
+      const graph = createNodesAndLinks(tags, tagCounts, tagPathMap, searchQuery, collapsedIds);
+      nodesRef.current = graph.nodes;
+      nodeIdMapRef.current = new Map(graph.nodes.map(n => [n.id, n]));
+      markerNodesRef.current = graph.nodes.filter(n => n.childCount > 0);
+      hitGridDirtyRef.current = true;
+      initialFitDoneRef.current = false; // 让 canvasSizeRef effect 重新 fitToView
+
+      if (graph.nodes.length > 0) {
+        buildSimulation(graph.nodes, graph.links);
+        fitToView(); // 从 DOM 读尺寸，确保居中
+      } else {
+        simRef.current?.stop();
+        renderFrame();
+      }
+      setHover(null);
+    };
+
+    if (!queryChanged) {
+      rebuild();
+      return undefined;
     }
-    setHover(null);
+    const timer = window.setTimeout(rebuild, 150);
+    return () => window.clearTimeout(timer);
   }, [tags, tagCounts, tagPathMap, searchQuery, collapsedIds, buildSimulation, renderFrame, fitToView]);
 
   // ── 坐标转换 ──
@@ -912,27 +929,58 @@ export const TagCloudView: React.FC<TagCloudViewProps> = ({
     return { x: (sx - p.x) / z, y: (sy - p.y) / z };
   }, []);
 
+  const ensureHitGrid = useCallback(() => {
+    if (!hitGridDirtyRef.current && hitGridRef.current) return hitGridRef.current;
+    const grid = new Map<string, Array<{ node: CloudNode; idx: number }>>();
+    const nodes = nodesRef.current;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      const key = `${Math.floor(n.x / HIT_GRID_CELL)},${Math.floor(n.y / HIT_GRID_CELL)}`;
+      const arr = grid.get(key);
+      if (arr) arr.push({ node: n, idx: i });
+      else grid.set(key, [{ node: n, idx: i }]);
+    }
+    hitGridRef.current = grid;
+    hitGridDirtyRef.current = false;
+    return grid;
+  }, []);
+
   const getNodeAtScreen = useCallback((sx: number, sy: number) => {
     const v = screenToVirtual(sx, sy);
-    const nodes = nodesRef.current;
-    for (let i = nodes.length - 1; i >= 0; i--) {
-      const n = nodes[i];
-      const dx = v.x - n.x;
-      const dy = v.y - n.y;
-      if (dx * dx + dy * dy <= n.radius * n.radius) return n;
+    const grid = ensureHitGrid();
+    const gx = Math.floor(v.x / HIT_GRID_CELL);
+    const gy = Math.floor(v.y / HIT_GRID_CELL);
+    // 节点最大半径 54 < cell，3x3 邻域即可覆盖所有可能命中的节点；
+    // 取数组序最大者，与逐帧从尾遍历的"最上层优先"语义一致
+    let bestIdx = -1;
+    let best: CloudNode | null = null;
+    for (let cx = gx - 1; cx <= gx + 1; cx += 1) {
+      for (let cy = gy - 1; cy <= gy + 1; cy += 1) {
+        const cell = grid.get(`${cx},${cy}`);
+        if (!cell) continue;
+        for (const { node, idx } of cell) {
+          const dx = v.x - node.x;
+          const dy = v.y - node.y;
+          if (dx * dx + dy * dy <= node.radius * node.radius && idx > bestIdx) {
+            bestIdx = idx;
+            best = node;
+          }
+        }
+      }
     }
-    return null;
-  }, [screenToVirtual]);
+    return best;
+  }, [screenToVirtual, ensureHitGrid]);
 
   const getToggleAtScreen = useCallback((sx: number, sy: number): CloudNode | null => {
     const v = screenToVirtual(sx, sy);
-    const markers = toggleMarkersRef.current;
     const toggleR = TOGGLE_RADIUS / zoomRef.current;
-    for (const tm of markers) {
-      const dx = v.x - tm.x;
-      const dy = v.y - tm.y;
+    for (const tmNode of markerNodesRef.current) {
+      const mx = tmNode.x + tmNode.radius + TOGGLE_RADIUS + 2;
+      const my = tmNode.y;
+      const dx = v.x - mx;
+      const dy = v.y - my;
       if (dx * dx + dy * dy <= toggleR * toggleR) {
-        return nodeMapGet(nodesRef.current, tm.nodeId) || null;
+        return tmNode;
       }
     }
     return null;
@@ -988,6 +1036,7 @@ export const TagCloudView: React.FC<TagCloudViewProps> = ({
       draggingNodeRef.current.targetY = draggingNodeRef.current.y;
       draggingNodeRef.current.vx = 0;
       draggingNodeRef.current.vy = 0;
+      hitGridDirtyRef.current = true;
       dragMovedRef.current = true;
       return;
     }
@@ -1004,17 +1053,16 @@ export const TagCloudView: React.FC<TagCloudViewProps> = ({
       return;
     }
 
-    // hover
+    // hover：仅在悬停目标变化时重绘，避免鼠标滑动时每帧全画布重画
     const node = getNodeAtScreen(sx, sy);
+    const nextId = node?.id || null;
     const prevId = hoverIdRef.current;
-    hoverIdRef.current = node?.id || null;
+    hoverIdRef.current = nextId;
     event.currentTarget.style.cursor = node ? 'grab' : 'default';
-    if (node && node.id !== prevId) {
-      setHover({ node, x: sx, y: sy });
-    } else if (!node && prevId) {
-      setHover(null);
+    if (nextId !== prevId) {
+      setHover(node ? { node, x: sx, y: sy } : null);
+      renderFrame();
     }
-    renderFrame();
   }, [screenToVirtual, getNodeAtScreen, renderFrame]);
 
   const handlePointerUp = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1083,6 +1131,7 @@ export const TagCloudView: React.FC<TagCloudViewProps> = ({
       node.vx = 0;
       node.vy = 0;
     }
+    hitGridDirtyRef.current = true;
     if (nodesRef.current.length <= 900) {
       simRef.current?.alpha(0.18).restart();
     }

@@ -50,10 +50,17 @@ function filterTreePreservingAncestors(
 
   function filterNode(node: TagTreeNode): TagTreeNode | null {
     if (!keepIds.has(node.id)) return null;
-    return {
-      ...node,
-      children: node.children.map(filterNode).filter(Boolean) as TagTreeNode[],
-    };
+    if (node.children.length === 0) return node;
+    let allChildrenKept = true;
+    const children: TagTreeNode[] = [];
+    for (const child of node.children) {
+      const kept = filterNode(child);
+      if (kept) children.push(kept);
+      if (kept !== child) allChildrenKept = false;
+    }
+    // 子树原样保留时复用原对象，保持引用稳定，让 TreeNodeRow 的 React.memo 生效
+    if (allChildrenKept && children.length === node.children.length) return node;
+    return { ...node, children };
   }
 
   return {
@@ -126,30 +133,22 @@ const TreeNodeRow: React.FC<{
         )}
       </div>
 
-      {/* 子节点容器 — 带连接线和展开动画 */}
-      {hasChildren && (
-        <div
-          className="overflow-hidden transition-all duration-200 ease-in-out"
-          style={{
-            maxHeight: expanded ? `${node.children.length * 44 + 100}px` : '0px',
-            opacity: expanded ? 1 : 0,
-          }}
-        >
-          <div className="ml-5 border-l-2 border-gray-200 dark:border-gray-700">
-            {node.children.map(child => (
-              <TreeNodeRow
-                key={child.id}
-                node={child}
-                level={level + 1}
-                tagCounts={tagCounts}
-                expanded={expanded}
-                selectedTagId={selectedTagId}
-                isMatching={false} // 子节点的高亮由父级处理
-                onToggle={onToggle}
-                onSelect={onSelect}
-              />
-            ))}
-          </div>
+      {/* 子节点容器 — 折叠时不渲染 DOM，避免全树节点常驻 */}
+      {hasChildren && expanded && (
+        <div className="ml-5 border-l-2 border-gray-200 dark:border-gray-700">
+          {node.children.map(child => (
+            <TreeNodeRow
+              key={child.id}
+              node={child}
+              level={level + 1}
+              tagCounts={tagCounts}
+              expanded={expanded}
+              selectedTagId={selectedTagId}
+              isMatching={false} // 子节点的高亮由父级处理
+              onToggle={onToggle}
+              onSelect={onSelect}
+            />
+          ))}
         </div>
       )}
     </div>

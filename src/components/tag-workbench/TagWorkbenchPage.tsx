@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { usePageState } from '../../hooks/usePageState';
 import { useBookmarkStore } from '../../store';
@@ -22,6 +22,8 @@ const TagWorkbenchPage: React.FC = () => {
   const [activeView, setActiveView] = useState<ViewTab>('tree');
   const [selectedTagId, setSelectedTagId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  // 搜索输入即时回显，树的过滤用低优先级值，避免大树每个键入字符都卡输入
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [tagTree, setTagTree] = useState<TagTreeNode[]>([]);
 
   useEffect(() => {
@@ -95,7 +97,7 @@ const TagWorkbenchPage: React.FC = () => {
                 tagTree={tagTree}
                 tagCounts={tagCounts}
                 tagPathMap={tagPathMap}
-                searchQuery={searchQuery}
+                searchQuery={deferredSearchQuery}
                 selectedTagId={selectedTagId}
                 onTagSelect={handleTagSelect}
               />

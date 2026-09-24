@@ -13,11 +13,17 @@ const TagPage: React.FC = () => {
   const tags = useBookmarkStore(s => s.tags);
 
   const decodedTagName = decodeURIComponent(tagName || '');
-  const targetTag = tags.find(t => t.name === decodedTagName || t.id === decodedTagName);
+  const targetTag = useMemo(
+    () => tags.find(t => t.name === decodedTagName || t.id === decodedTagName),
+    [tags, decodedTagName]
+  );
   const targetTagId = targetTag?.id;
-  const tagBookmarks = targetTagId
-    ? bookmarks.filter(bookmark => bookmark.tagIds?.includes(targetTagId))
-    : [];
+  const tagBookmarks = useMemo(
+    () => (targetTagId
+      ? bookmarks.filter(bookmark => bookmark.tagIds?.includes(targetTagId))
+      : []),
+    [bookmarks, targetTagId]
+  );
 
   const displayTitle = useMemo(() => {
     if (targetTag) return formatTagPath(targetTag.id, tags);
