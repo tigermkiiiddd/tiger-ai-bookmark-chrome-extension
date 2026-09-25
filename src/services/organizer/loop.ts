@@ -25,13 +25,14 @@ export async function runOrganizerLoop(
   patchSession: SessionPatcher,
   getActionLog: () => OrganizerAction[],
   onAction: ((action: OrganizerAction) => void) | undefined,
-  systemStats: string
+  systemStats: string,
+  opts?: { signal?: AbortSignal; sessionID?: string }
 ): Promise<void> {
   const abort = new AbortController();
   activeOrganizerAbort = abort;
   const signal = abort.signal;
   try {
-    await driveLoop(initialMessages, storeGet, storeSet, patchSession, getActionLog, onAction, systemStats, signal);
+    await driveLoop(initialMessages, storeGet, storeSet, patchSession, getActionLog, onAction, systemStats, signal, opts?.sessionID);
   } finally {
     activeOrganizerAbort = null;
   }
@@ -45,7 +46,8 @@ async function driveLoop(
   getActionLog: () => OrganizerAction[],
   onAction: ((action: OrganizerAction) => void) | undefined,
   systemStats: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  sessionID?: string
 ): Promise<void> {
   const settings = storeGet().settings;
   await aiBridge.ensureReady(settings);
@@ -90,19 +92,65 @@ async function driveLoop(
   };
 
   type ChatResponse = Awaited<ReturnType<typeof aiBridge.chatWithTools>>;
+
+  // ─── 流式 UI 更新：本轮调用的思考/正文增量实时写入一条临时 assistant 占位消息 ───
+  // onDelta 触发频率很高，直接 patch store 会造成渲染风暴，按 80ms 节流；
+  // 调用结束后占位被移除，由最终 assistant 消息（不带 streaming 标志）替代
+  let streamMsgId: string | null = null;
+  let streamReasoning = '';
+  let streamContent = '';
+  let lastStreamPatch = 0;
+
+  const removeStreamPlaceholder = () => {
+    if (!streamMsgId) return;
+    const id = streamMsgId;
+    streamMsgId = null;
+    currentMessages = currentMessages.filter(m => m.id !== id);
+    patchSession({ messages: currentMessages });
+  };
+
+  const onDelta = (delta: { reasoning?: string; content?: string }) => {
+    if (delta.reasoning) streamReasoning += delta.reasoning;
+    if (delta.content) streamContent += delta.content;
+    const now = Date.now();
+    if (!streamMsgId) {
+      streamMsgId = `streaming_${now}`;
+      currentMessages = [
+        ...currentMessages,
+        { id: streamMsgId, role: 'assistant', content: '', streaming: true, timestamp: now },
+      ];
+      lastStreamPatch = now;
+      patchSession({ messages: currentMessages });
+      return;
+    }
+    if (now - lastStreamPatch >= 80) {
+      lastStreamPatch = now;
+      const id = streamMsgId;
+      currentMessages = currentMessages.map(m =>
+        m.id === id
+          ? { ...m, reasoningContent: streamReasoning || undefined, content: streamContent }
+          : m
+      );
+      patchSession({ messages: currentMessages });
+    }
+  };
+
   const doChatCall = async (): Promise<ChatResponse> => {
+    streamMsgId = null;
+    streamReasoning = '';
+    streamContent = '';
     try {
-      return await aiBridge.chatWithTools(settings, chatMessages, ALL_ORGANIZER_TOOLS, { signal });
+      return await aiBridge.chatWithTools(settings, chatMessages, ALL_ORGANIZER_TOOLS, { signal, sessionID, onDelta });
     } catch (err) {
       if (isAbortError(err)) throw err; // 用户停止：直接上抛，不走压缩重试
       const msg = err instanceof Error ? err.message : String(err);
       if (!isContextOverflowError(msg)) throw err;
       // 上游报上下文超限（常见于未配置/低估模型上限）：强制压缩后重试一次
       console.warn('[Organizer] 上游报上下文超限，强制压缩历史后重试');
-      const compacted = await compactHistory(currentMessages, getActionLog(), settings, signal);
+      const compacted = await compactHistory(currentMessages, getActionLog(), settings, signal, sessionID);
       if (compacted === currentMessages) throw err; // 没有可压缩的中段，原样抛出
       applyCompaction(compacted);
-      return aiBridge.chatWithTools(settings, chatMessages, ALL_ORGANIZER_TOOLS, { signal });
+      return aiBridge.chatWithTools(settings, chatMessages, ALL_ORGANIZER_TOOLS, { signal, sessionID, onDelta });
     }
   };
 
@@ -118,7 +166,7 @@ async function driveLoop(
       // Compact：基于上游返回的真实 usage.prompt_tokens，达到模型最大上下文 80% 时压缩
       if (i > 0 && typeof lastPromptTokens === 'number' && lastPromptTokens >= maxContext * COMPACT_RATIO) {
         console.info(`[Organizer] 第 ${i + 1} 轮前触发上下文压缩（prompt ${lastPromptTokens} / max ${maxContext}）`);
-        const compacted = await compactHistory(currentMessages, getActionLog(), settings, signal);
+        const compacted = await compactHistory(currentMessages, getActionLog(), settings, signal, sessionID);
         if (compacted !== currentMessages) applyCompaction(compacted);
       }
 
@@ -126,9 +174,12 @@ async function driveLoop(
       try {
         response = await doChatCall();
       } catch (err) {
+        removeStreamPlaceholder();
         if (isAbortError(err)) { stopReason = 'aborted'; break; } // 停止请求发生在 LLM 调用中：安静退出
         throw err;
       }
+      // 占位消息使命结束：移除后由本轮最终 assistant 消息（含完整正文/思考/工具调用）替代
+      removeStreamPlaceholder();
       if (signal.aborted) { stopReason = 'aborted'; break; } // LLM 调用期间被停止：丢弃本轮响应
 
       if (typeof response.usage?.prompt_tokens === 'number') {
@@ -203,7 +254,7 @@ async function driveLoop(
         }
         let raw: string;
         try {
-          raw = await executeOrganizerTool(tc.function.name, parsedArgs, storeGet, onAction, storeSet);
+          raw = await executeOrganizerTool(tc.function.name, parsedArgs, storeGet, onAction, storeSet, signal);
         } catch (toolErr) {
           // 单个工具异常不终止整个循环：错误作为工具结果返回，由模型向用户说明或自行调整
           console.error(`[Organizer] 工具 ${tc.function.name} 执行失败:`, toolErr);

@@ -16,12 +16,17 @@ const COMPACT_INSTRUCTION = `你是书签整理助手的上下文压缩模块。
 对话内容：
 `;
 
-async function summarizeMiddle(middleText: string, settings: Settings, signal?: AbortSignal): Promise<string> {
+async function summarizeMiddle(
+  middleText: string,
+  settings: Settings,
+  signal?: AbortSignal,
+  sessionID?: string
+): Promise<string> {
   const res = await aiBridge.chatWithTools(
     settings,
     [{ role: 'user', content: COMPACT_INSTRUCTION + middleText }],
     [],
-    { temperature: 0.2, maxTokens: 800, signal }
+    { temperature: 0.2, maxTokens: 800, signal, sessionID }
   );
   const text = (res.content || '').trim();
   if (!text) throw new Error('压缩摘要为空');
@@ -45,7 +50,8 @@ export async function compactHistory(
   messages: AgentMessage[],
   log: OrganizerAction[],
   settings: Settings,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  sessionID?: string
 ): Promise<AgentMessage[]> {
   const firstUserIdx = messages.findIndex((m) => m.role === 'user');
   if (firstUserIdx < 0) throw new Error('对话中没有用户消息，无法压缩');
@@ -82,7 +88,7 @@ export async function compactHistory(
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < COMPACT_RETRY; attempt++) {
     try {
-      summary = await summarizeMiddle(middleText, settings, signal);
+      summary = await summarizeMiddle(middleText, settings, signal, sessionID);
       break;
     } catch (e) {
       lastErr = e;

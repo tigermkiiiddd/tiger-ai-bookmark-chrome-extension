@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Send, Loader2, Bot, User, Wrench, Trash2, Sparkles, Check, X, AlertTriangle, ShieldCheck, History, Plus, Square } from 'lucide-react';
+import { Send, Loader2, Bot, User, Wrench, Trash2, Sparkles, Check, X, CheckCheck, Undo2, AlertTriangle, ShieldCheck, History, Plus, Square } from 'lucide-react';
 import { useBookmarkStore } from '../../store';
 import type { OrganizerAction, OrganizerSession } from '../../types/organizer';
 import { MarkdownContent } from './MarkdownContent';
@@ -41,8 +41,13 @@ const getActionDescription = (action: OrganizerAction): string => {
       return t('organizeActMergeTags', [((p.sourcePaths as string[]) || []).join(', '), String(p.targetPath || '')]);
     case 'move_tag':
       return t('organizeActMoveTag', [String(p.tagPath || ''), String(p.parentPath || t('organizeRoot'))]);
-    case 'delete_tags':
-      return t('organizeActDeleteTags', [((p.tagPaths as string[]) || []).map((n: string) => `"${n}"`).join(', ')]);
+    case 'delete_tags': {
+      // 标签工具按"每个标签一条 action"上报，参数是单数 tagPath；批量 tagPaths 为兼容保留
+      const names = ((p.tagPaths as string[]) || []).map((n: string) => `"${n}"`).join(', ');
+      return t('organizeActDeleteTags', [names || String(p.tagPath || '')]);
+    }
+    case 'enrich_bookmarks':
+      return t('organizeActEnrich', [String(p.count ?? '')]);
     default:
       return action.type;
   }
@@ -60,6 +65,7 @@ const getActionIcon = (type: OrganizerAction['type']): React.ReactNode => {
     case 'restore_bookmarks': return <span className={`text-teal-500 ${base}`}>{t('organizeIcoRestore')}</span>;
     case 'delete_bookmarks': return <span className={`text-red-500 ${base}`}>{t('organizeIcoDelete')}</span>;
     case 'set_ratings': return <span className={`text-yellow-500 ${base}`}>{t('organizeIcoSetRating')}</span>;
+    case 'enrich_bookmarks': return <span className={`text-indigo-500 ${base}`}>{t('organizeIcoEnrich')}</span>;
     case 'rename_tag': return <span className={`text-blue-500 ${base}`}>{t('organizeIcoRenameTag')}</span>;
     case 'merge_tags': return <span className={`text-purple-500 ${base}`}>{t('organizeIcoMergeTags')}</span>;
     case 'move_tag': return <span className={`text-cyan-500 ${base}`}>{t('organizeIcoMoveTag')}</span>;
@@ -100,6 +106,8 @@ export const AgentChatPanel: React.FC = () => {
   const deleteOrganizerSession = useBookmarkStore(s => s.deleteOrganizerSession);
   const confirmOrganizerAction = useBookmarkStore(s => s.confirmOrganizerAction);
   const rejectOrganizerAction = useBookmarkStore(s => s.rejectOrganizerAction);
+  const confirmAllOrganizerActions = useBookmarkStore(s => s.confirmAllOrganizerActions);
+  const rejectAllOrganizerActions = useBookmarkStore(s => s.rejectAllOrganizerActions);
   const clearOrganizerActionLog = useBookmarkStore(s => s.clearOrganizerActionLog);
 
   const activeSession: OrganizerSession | undefined = sessions.find(s => s.id === activeSessionId);
@@ -279,13 +287,29 @@ export const AgentChatPanel: React.FC = () => {
               <span className="text-xs font-semibold text-amber-800 dark:text-amber-300">{t('organizeApprove')}</span>
               <span className="text-xs text-amber-600 dark:text-amber-400">({pendingActions.length})</span>
             </div>
-            <button
-              onClick={clearOrganizerActionLog}
-              className="p-1 text-amber-600/60 hover:text-amber-700 dark:text-amber-400/60 dark:hover:text-amber-300 rounded transition-colors"
-              title={t('organizeClearLog')}
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center gap-0.5">
+              <button
+                onClick={() => confirmAllOrganizerActions()}
+                className="p-1 text-green-600/70 hover:text-green-700 dark:text-green-400/70 dark:hover:text-green-300 rounded transition-colors"
+                title={t('organizeApproveAll')}
+              >
+                <CheckCheck className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => rejectAllOrganizerActions()}
+                className="p-1 text-red-500/70 hover:text-red-600 dark:text-red-400/70 dark:hover:text-red-300 rounded transition-colors"
+                title={t('organizeRejectAll')}
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={clearOrganizerActionLog}
+                className="p-1 text-amber-600/60 hover:text-amber-700 dark:text-amber-400/60 dark:hover:text-amber-300 rounded transition-colors"
+                title={t('organizeClearLog')}
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
           <div className="max-h-[160px] overflow-y-auto px-3 py-2 space-y-2">
             {pendingActions.map((action) => (
@@ -380,6 +404,30 @@ export const AgentChatPanel: React.FC = () => {
                 </div>
               )}
 
+              {/* 思考内容：流式中实时展开（只显示尾部避免长文本卡顿），历史消息折叠可查 */}
+              {msg.role === 'assistant' && msg.reasoningContent && (
+                msg.streaming ? (
+                  <div className="px-3 py-2 rounded-2xl bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 max-h-44 overflow-y-auto">
+                    <div className="flex items-center gap-1.5 mb-1 text-[11px] font-medium text-purple-500">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      {t('organizeThinking')}
+                    </div>
+                    <p className="text-xs text-gray-500 dark:text-gray-400 whitespace-pre-wrap break-words leading-relaxed">
+                      {msg.reasoningContent.slice(-800)}
+                    </p>
+                  </div>
+                ) : (
+                  <details className="group">
+                    <summary className="cursor-pointer select-none text-[11px] text-gray-400 hover:text-purple-500 transition-colors">
+                      {t('organizeThoughtProcess')}
+                    </summary>
+                    <p className="mt-1 px-3 py-2 rounded-xl bg-gray-50 dark:bg-gray-800/60 text-xs text-gray-500 dark:text-gray-400 whitespace-pre-wrap break-words max-h-60 overflow-y-auto">
+                      {msg.reasoningContent}
+                    </p>
+                  </details>
+                )
+              )}
+
               {msg.content && (
                 <div className={`px-3.5 py-2.5 rounded-2xl text-sm ${msg.role === 'assistant' ? '' : 'whitespace-pre-wrap'} ${
                   msg.role === 'user'
@@ -388,15 +436,22 @@ export const AgentChatPanel: React.FC = () => {
                     ? 'bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 rounded-bl-md'
                     : 'bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-200 rounded-bl-md shadow-sm'
                 }`}>
-                  {msg.role === 'assistant' ? <MarkdownContent content={msg.content} /> : msg.content}
+                  {msg.role === 'assistant' ? (
+                    <>
+                      <MarkdownContent content={msg.content} />
+                      {msg.streaming && (
+                        <span className="inline-block w-2 h-4 ml-0.5 align-middle bg-purple-400 animate-pulse rounded-sm" />
+                      )}
+                    </>
+                  ) : msg.content}
                 </div>
               )}
             </div>
           </div>
         ))}
 
-        {/* 正在处理指示 */}
-        {isProcessing && (
+        {/* 正在处理指示：流式消息（思考流/打字机）已在展示进度时不再重复显示 */}
+        {isProcessing && !messages.some(m => m.streaming) && (
           <div className="flex gap-2.5">
             <div className="shrink-0 w-7 h-7 rounded-full bg-purple-100 dark:bg-purple-900/40 flex items-center justify-center">
               <Bot className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />

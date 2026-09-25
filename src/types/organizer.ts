@@ -10,6 +10,8 @@ export interface AgentMessage {
   toolCalls?: ToolCall[];
   toolResults?: { toolCallId: string; name: string; result: string }[];
   reasoningContent?: string;
+  /** 流式生成中：思考/正文仍在增量到达，UI 据此显示思考流与打字机光标（最终消息不带此标志） */
+  streaming?: boolean;
   timestamp: number;
 }
 

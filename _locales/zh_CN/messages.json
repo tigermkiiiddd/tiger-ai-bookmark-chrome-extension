@@ -755,6 +755,12 @@
   "organizeClearLog": {
     "message": "清空记录"
   },
+  "organizeApproveAll": {
+    "message": "全部确认（保留所有改动）"
+  },
+  "organizeRejectAll": {
+    "message": "全部拒绝并撤销"
+  },
   "organizeEmptyTitle": {
     "message": "我是你的智能整理助手"
   },
@@ -772,6 +778,12 @@
   },
   "organizeToolCall": {
     "message": "调用工具"
+  },
+  "organizeThinking": {
+    "message": "思考中…"
+  },
+  "organizeThoughtProcess": {
+    "message": "思考过程"
   },
   "organizeProcessing": {
     "message": "AI 正在思考..."
@@ -853,6 +865,12 @@
   },
   "organizeIcoSetRating": {
     "message": "评分"
+  },
+  "organizeIcoEnrich": {
+    "message": "AI更新"
+  },
+  "organizeActEnrich": {
+    "message": "AI 更新 $1 个书签"
   },
   "organizeIcoRenameTag": {
     "message": "重命名"

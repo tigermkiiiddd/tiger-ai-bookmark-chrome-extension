@@ -172,7 +172,8 @@ export function createOrganizerSlice(
                 sess.id === sessionId ? { ...sess, actionLog: [...sess.actionLog, action] } : sess
               )
             ),
-          statsSnapshot
+          statsSnapshot,
+          { sessionID: sessionId }
         );
       } catch (error) {
         console.error('[Organizer] 智能整理对话失败:', error);
@@ -360,6 +361,48 @@ export function createOrganizerSlice(
       const activeId = get().organizerActiveSessionId;
       if (!activeId) return;
       patchSession(activeId, { actionLog: [] });
+    },
+
+    confirmAllOrganizerActions: () => {
+      const activeId = get().organizerActiveSessionId;
+      if (!activeId) return;
+      setSessions((s) =>
+        s.organizerSessions.map((sess) =>
+          sess.id === activeId
+            ? {
+                ...sess,
+                actionLog: sess.actionLog.map((a) => (a.status === 'executed' ? { ...a, status: 'confirmed' as const } : a)),
+              }
+            : sess
+        )
+      );
+    },
+
+    rejectAllOrganizerActions: async () => {
+      const state = get();
+      const activeId = state.organizerActiveSessionId;
+      if (!activeId) return;
+      const session: OrganizerSession | undefined = state.organizerSessions.find((s: OrganizerSession) => s.id === activeId);
+      const pending = (session?.actionLog ?? []).filter((a: OrganizerAction) => a.status === 'executed');
+      if (pending.length === 0) return;
+      setSessions((s) =>
+        s.organizerSessions.map((sess) =>
+          sess.id === activeId
+            ? {
+                ...sess,
+                actionLog: sess.actionLog.map((a) => (a.status === 'executed' ? { ...a, status: 'rejected' as const } : a)),
+              }
+            : sess
+        )
+      );
+      // 逐条串行撤销，避免并发写存储；合并不支持自动撤销，只提示一次
+      const undoable = pending.filter((a: OrganizerAction) => a.undoData);
+      for (const action of undoable) {
+        await state.undoOrganizerAction(action.id);
+      }
+      if (undoable.length < pending.length) {
+        set({ organizerError: '部分操作（合并类）不支持自动撤销，请手动处理' });
+      }
     },
   };
 }

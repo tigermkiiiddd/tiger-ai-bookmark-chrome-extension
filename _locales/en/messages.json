@@ -755,6 +755,12 @@
   "organizeClearLog": {
     "message": "Clear log"
   },
+  "organizeApproveAll": {
+    "message": "Confirm all (keep changes)"
+  },
+  "organizeRejectAll": {
+    "message": "Reject all & undo"
+  },
   "organizeEmptyTitle": {
     "message": "I'm your smart organizing assistant"
   },
@@ -772,6 +778,12 @@
   },
   "organizeToolCall": {
     "message": "Tool call"
+  },
+  "organizeThinking": {
+    "message": "Thinking..."
+  },
+  "organizeThoughtProcess": {
+    "message": "Thought process"
   },
   "organizeProcessing": {
     "message": "AI is thinking..."
@@ -853,6 +865,12 @@
   },
   "organizeIcoSetRating": {
     "message": "Rating"
+  },
+  "organizeIcoEnrich": {
+    "message": "AI update"
+  },
+  "organizeActEnrich": {
+    "message": "AI-update $1 bookmarks"
   },
   "organizeIcoRenameTag": {
     "message": "Rename"
