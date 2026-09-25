@@ -259,7 +259,7 @@ export function createBookmarkSlice(
           tags: [],
           categories: [],
           settings: settingsInitialState.settings,
-          searchQuery: '',
+          searchTerms: [],
           activeFilters: { tags: [], categories: [], status: [] },
           selectedBookmarks: [],
           tagStats: {},

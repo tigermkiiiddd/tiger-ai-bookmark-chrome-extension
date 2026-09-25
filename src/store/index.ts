@@ -38,7 +38,8 @@ interface CoreState {
   tags: Tag[];
   categories: Category[];
 
-  searchQuery: string;
+  searchTerms: string[];
+  searchMatch: 'all' | 'any';
   activeFilters: FilterOptions;
   selectedBookmarks: string[];
   currentView: 'grid' | 'list' | 'domain';
@@ -110,7 +111,8 @@ export const useBookmarkStore = create<BookmarkStore>()(
       tags: [],
       categories: [],
 
-      searchQuery: '',
+      searchTerms: [],
+      searchMatch: 'all',
       activeFilters: {
         tags: [],
         categories: [],
@@ -180,7 +182,8 @@ export const useBookmarkStore = create<BookmarkStore>()(
       name: 'tigermark-store',
       partialize: (state: BookmarkStore) => ({
         currentView: state.currentView,
-        searchQuery: state.searchQuery,
+        searchTerms: state.searchTerms,
+        searchMatch: state.searchMatch,
         activeFilters: state.activeFilters,
         sortBy: state.sortBy,
         sortOrder: state.sortOrder,

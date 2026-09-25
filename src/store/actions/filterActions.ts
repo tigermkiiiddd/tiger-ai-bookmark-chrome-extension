@@ -1,9 +1,11 @@
 import type { Bookmark, FilterOptions, BookmarkSortBy } from '../../types/index';
 import { computeFilteredBookmarks, type FilterStateSlice } from '../selectors/filteredBookmarksSelector';
+import { splitSearchTerms } from '../../utils/searchQueryParser';
 
 const FILTER_INPUT_KEYS = new Set([
   'bookmarks',
-  'searchQuery',
+  'searchTerms',
+  'searchMatch',
   'activeFilters',
   'sortBy',
   'sortOrder',
@@ -71,8 +73,35 @@ export function createFilterActions(
   };
 
   return {
+    /** 整体替换搜索关键字（URL 同步等场景用），输入按空格/| 拆分为多个关键字 */
     setSearchQuery: (query: string) => {
-      setWithFilter({ searchQuery: query, displayedCount: 20 });
+      setWithFilter({ searchTerms: splitSearchTerms(query), displayedCount: 20 });
+    },
+
+    /** 追加搜索关键字（重复的跳过，不覆盖已有关键字），实现多次添加逐个收窄 */
+    addSearchTerms: (input: string) => {
+      const tokens = splitSearchTerms(input);
+      if (tokens.length === 0) return;
+      const merged = [...(get().searchTerms || [])];
+      for (const token of tokens) {
+        if (!merged.includes(token)) merged.push(token);
+      }
+      setWithFilter({ searchTerms: merged, displayedCount: 20 });
+    },
+
+    removeSearchTerm: (term: string) => {
+      setWithFilter({
+        searchTerms: (get().searchTerms || []).filter((t: string) => t !== term),
+        displayedCount: 20,
+      });
+    },
+
+    clearSearchTerms: () => {
+      setWithFilter({ searchTerms: [], displayedCount: 20 });
+    },
+
+    setSearchMatch: (mode: 'all' | 'any') => {
+      setWithFilter({ searchMatch: mode });
     },
 
     setActiveFilters: (filters: FilterOptions) => {
@@ -81,7 +110,7 @@ export function createFilterActions(
 
     clearFilters: () => {
       setWithFilter({
-        searchQuery: '',
+        searchTerms: [],
         activeFilters: { tags: [], categories: [], status: [] },
         displayedCount: 20,
       });

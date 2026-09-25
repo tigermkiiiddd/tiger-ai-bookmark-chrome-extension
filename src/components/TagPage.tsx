@@ -32,7 +32,7 @@ const TagPage: React.FC = () => {
   const sortedTagBookmarks = useMemo(
     () => computeFilteredBookmarks({
       bookmarks: tagBookmarks,
-      searchQuery: '',
+      searchTerms: [],
       activeFilters: {},
       sortBy,
       sortOrder,

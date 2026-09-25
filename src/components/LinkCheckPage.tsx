@@ -96,7 +96,8 @@ const LinkCheckPage: React.FC = () => {
     settings,
     updateSettings,
     getFilteredBookmarks,
-    searchQuery,
+    searchTerms,
+    searchMatch,
     activeFilters,
     sortBy,
     sortOrder,
@@ -122,7 +123,7 @@ const LinkCheckPage: React.FC = () => {
 
   const filteredForCheck = useMemo(
     () => getFilteredBookmarks(),
-    [bookmarks, searchQuery, activeFilters, sortBy, sortOrder, categories]
+    [bookmarks, searchTerms, searchMatch, activeFilters, sortBy, sortOrder, categories]
   );
 
   const queue = useMemo(

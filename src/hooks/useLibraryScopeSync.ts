@@ -10,7 +10,7 @@ export function useLibraryScopeSync() {
   const [searchParams, setSearchParams] = useSearchParams();
   const initialized = useRef(false);
 
-  const searchQuery = useBookmarkStore(s => s.searchQuery);
+  const searchTerms = useBookmarkStore(s => s.searchTerms);
   const activeFilters = useBookmarkStore(s => s.activeFilters);
   const setSearchQuery = useBookmarkStore(s => s.setSearchQuery);
   const setActiveFilters = useBookmarkStore(s => s.setActiveFilters);
@@ -58,11 +58,11 @@ export function useLibraryScopeSync() {
     if (!initialized.current) return;
 
     const params = new URLSearchParams();
-    if (searchQuery) params.set('q', searchQuery);
+    if (searchTerms.length) params.set('q', searchTerms.join(' '));
     if (activeFilters.categories?.length) params.set('cat', activeFilters.categories.join(','));
     if (activeFilters.tags?.length) params.set('tag', activeFilters.tags.join(','));
     if (activeFilters.status?.length) params.set('status', activeFilters.status.join(','));
 
     setSearchParams(params, { replace: true });
-  }, [searchQuery, activeFilters, setSearchParams]);
+  }, [searchTerms, activeFilters, setSearchParams]);
 }

@@ -468,11 +468,13 @@ export interface ArchiveError {
 }
 
 // 列表排序维度
-export type BookmarkSortBy = 'createdAt' | 'updatedAt' | 'title' | 'category' | 'rating';
+export type BookmarkSortBy = 'createdAt' | 'updatedAt' | 'title' | 'category' | 'rating' | 'tagCount';
 
 // 过滤器选项类型
 export interface FilterOptions {
   tags?: string[];
+  /** 多个标签的组合方式：any=具有任一标签（默认），all=同时具有所有标签 */
+  tagMatch?: 'any' | 'all';
   categories?: string[];
   /** active | archived | site_dead | page_dead；dead 表示全部失效（兼容） */
   status?: StatusFilterValue[];

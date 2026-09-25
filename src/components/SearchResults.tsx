@@ -7,7 +7,7 @@ import PaginatedBookmarkList from './common/PaginatedBookmarkList';
 
 const SearchResults: React.FC = () => {
   usePageState();
-  const searchQuery = useBookmarkStore(s => s.searchQuery);
+  const searchTerms = useBookmarkStore(s => s.searchTerms);
   const filteredBookmarks = useBookmarkStore(s => s.filteredBookmarks);
   const clearFilters = useBookmarkStore(s => s.clearFilters);
 
@@ -31,8 +31,8 @@ const SearchResults: React.FC = () => {
               搜索结果
             </h1>
             <p className="text-gray-600 dark:text-gray-400">
-              {searchQuery
-                ? `搜索 "${searchQuery}" 找到 ${filteredBookmarks.length} 个结果`
+              {searchTerms.length > 0
+                ? `搜索 "${searchTerms.join(' ')}" 找到 ${filteredBookmarks.length} 个结果`
                 : `筛选结果：${filteredBookmarks.length} 个书签`}
             </p>
           </div>

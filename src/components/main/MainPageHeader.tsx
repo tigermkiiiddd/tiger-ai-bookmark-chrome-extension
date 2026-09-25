@@ -11,6 +11,7 @@ import {
   isLinkCheckSkipEnabled
 } from '../../utils/linkCheck';
 import { STATUS_FILTER_LABELS } from '../../utils/statusFilter';
+import MatchToggle from '../common/MatchToggle';
 import type { Bookmark, StatusFilterValue } from '../../types';
 
 interface MainPageHeaderProps {
@@ -28,14 +29,16 @@ const MainPageHeader: React.FC<MainPageHeaderProps> = ({
 }) => {
   const navigate = useNavigate();
   const bookmarks = useBookmarkStore(s => s.bookmarks);
-  const searchQuery = useBookmarkStore(s => s.searchQuery);
+  const searchTerms = useBookmarkStore(s => s.searchTerms);
+  const searchMatch = useBookmarkStore(s => s.searchMatch);
   const activeFilters = useBookmarkStore(s => s.activeFilters);
   const selectedBookmarks = useBookmarkStore(s => s.selectedBookmarks);
   const isLoading = useBookmarkStore(s => s.isLoading);
   const settings = useBookmarkStore(s => s.settings);
   const categories = useBookmarkStore(s => s.categories);
   const tags = useBookmarkStore(s => s.tags);
-  const setSearchQuery = useBookmarkStore(s => s.setSearchQuery);
+  const removeSearchTerm = useBookmarkStore(s => s.removeSearchTerm);
+  const setSearchMatch = useBookmarkStore(s => s.setSearchMatch);
   const setActiveFilters = useBookmarkStore(s => s.setActiveFilters);
   const clearFilters = useBookmarkStore(s => s.clearFilters);
   const clearSelection = useBookmarkStore(s => s.clearSelection);
@@ -128,7 +131,7 @@ const MainPageHeader: React.FC<MainPageHeaderProps> = ({
     navigate('/link-check');
   };
 
-  const hasActiveFilters = searchQuery ||
+  const hasActiveFilters = searchTerms.length > 0 ||
     (activeFilters.tags || []).length > 0 ||
     (activeFilters.categories || []).length > 0 ||
     (activeFilters.status || []).length > 0;
@@ -243,18 +246,27 @@ const MainPageHeader: React.FC<MainPageHeaderProps> = ({
 
       {hasActiveFilters && (
         <div className="mt-4 flex flex-wrap items-center gap-2">
-          {searchQuery && (
-            <span className="inline-flex items-center gap-1 px-3 py-1 bg-primary/10 text-primary text-sm rounded-full">
-              搜索: &quot;{searchQuery}&quot;
+          {searchTerms.map(term => (
+            <span key={`term-${term}`} className="inline-flex items-center gap-1 px-3 py-1 bg-primary/10 text-primary text-sm rounded-full">
+              搜索: &quot;{term}&quot;
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
+                onClick={() => removeSearchTerm(term)}
                 className="p-0.5 rounded-full hover:bg-primary/20"
-                aria-label="清除搜索"
+                aria-label={`移除搜索关键字 ${term}`}
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </span>
+          ))}
+          {searchTerms.length >= 2 && (
+            <MatchToggle value={searchMatch} onChange={setSearchMatch} />
+          )}
+          {(activeFilters.tags || []).length >= 2 && (
+            <MatchToggle
+              value={activeFilters.tagMatch ?? 'any'}
+              onChange={mode => setActiveFilters({ ...activeFilters, tagMatch: mode })}
+            />
           )}
           {(activeFilters.tags || []).map(tag => (
             <span key={tag} className="inline-flex items-center gap-1 px-3 py-1 bg-blue-100 dark:bg-blue-900/50 text-blue-800 dark:text-blue-300 text-sm rounded-full">

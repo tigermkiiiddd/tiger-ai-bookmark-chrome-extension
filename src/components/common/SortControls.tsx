@@ -9,6 +9,7 @@ const SORT_OPTIONS: { value: BookmarkSortBy; label: string }[] = [
   { value: 'updatedAt', label: '更新时间' },
   { value: 'title', label: '标题' },
   { value: 'category', label: '分类' },
+  { value: 'tagCount', label: '标签数量' },
 ];
 
 /** 排序下拉 + 升降序切换，直接读写全局 sortBy/sortOrder */

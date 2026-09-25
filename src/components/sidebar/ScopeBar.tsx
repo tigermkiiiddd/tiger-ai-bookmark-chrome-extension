@@ -1,25 +1,25 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { Search, X } from 'lucide-react';
 import { useBookmarkStore } from '../../store';
 import { getCategoryPath } from '../../utils/categoryTreeBuilder';
 import { formatTagPath } from '../../utils/tagPath';
 import { STATUS_FILTER_LABELS } from '../../utils/statusFilter';
+import MatchToggle from '../common/MatchToggle';
 import type { StatusFilterValue } from '../../types';
 
 const ScopeBar: React.FC = () => {
-  const searchQuery = useBookmarkStore(s => s.searchQuery);
+  const searchTerms = useBookmarkStore(s => s.searchTerms);
+  const searchMatch = useBookmarkStore(s => s.searchMatch);
   const activeFilters = useBookmarkStore(s => s.activeFilters);
   const categories = useBookmarkStore(s => s.categories);
   const tags = useBookmarkStore(s => s.tags);
-  const setSearchQuery = useBookmarkStore(s => s.setSearchQuery);
+  const addSearchTerms = useBookmarkStore(s => s.addSearchTerms);
+  const removeSearchTerm = useBookmarkStore(s => s.removeSearchTerm);
+  const setSearchMatch = useBookmarkStore(s => s.setSearchMatch);
   const setActiveFilters = useBookmarkStore(s => s.setActiveFilters);
   const clearFilters = useBookmarkStore(s => s.clearFilters);
 
-  const [draftQuery, setDraftQuery] = useState(searchQuery);
-
-  useEffect(() => {
-    setDraftQuery(searchQuery);
-  }, [searchQuery]);
+  const [draftQuery, setDraftQuery] = useState('');
 
   const tagIdSet = useMemo(() => new Set(tags.map(t => t.id)), [tags]);
   const tagNameToIdMap = useMemo(() => new Map(tags.map(t => [t.id, t])), [tags]);
@@ -51,22 +51,19 @@ const ScopeBar: React.FC = () => {
     [activeFilters, setActiveFilters]
   );
 
+  // 回车：把输入追加为新关键字（叠加，不覆盖已有关键字）
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
-      if (e.key === 'Enter') {
-        setSearchQuery(draftQuery);
+      if (e.key === 'Enter' && draftQuery.trim()) {
+        addSearchTerms(draftQuery);
+        setDraftQuery('');
       }
     },
-    [draftQuery, setSearchQuery]
+    [draftQuery, addSearchTerms]
   );
 
-  const handleClearInput = useCallback(() => {
-    setDraftQuery('');
-    setSearchQuery('');
-  }, [setSearchQuery]);
-
   const hasFilters =
-    searchQuery ||
+    searchTerms.length > 0 ||
     (activeFilters.tags || []).length > 0 ||
     (activeFilters.categories || []).length > 0 ||
     (activeFilters.status || []).length > 0;
@@ -80,12 +77,12 @@ const ScopeBar: React.FC = () => {
           value={draftQuery}
           onChange={(e) => setDraftQuery(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="搜索书签..."
+          placeholder="输入关键字，回车添加（可多个）"
           className="w-full pl-9 pr-3 py-1.5 text-sm border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white placeholder:text-gray-500 focus:ring-2 focus:ring-primary focus:border-primary"
         />
         {draftQuery && (
           <button
-            onClick={handleClearInput}
+            onClick={() => setDraftQuery('')}
             className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 hover:bg-gray-200 dark:hover:bg-gray-600 rounded"
           >
             <X className="w-3.5 h-3.5 text-gray-500" />
@@ -95,13 +92,16 @@ const ScopeBar: React.FC = () => {
 
       {hasFilters && (
         <div className="flex flex-wrap gap-1.5">
-          {searchQuery && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-xs bg-primary/10 text-primary rounded-full">
-              &quot;{searchQuery}&quot;
-              <button onClick={handleClearInput} className="p-0.5 rounded-full hover:bg-primary/20">
+          {searchTerms.map(term => (
+            <span key={`term-${term}`} className="inline-flex items-center gap-1 px-2 py-0.5 text-xs bg-primary/10 text-primary rounded-full">
+              &quot;{term}&quot;
+              <button onClick={() => removeSearchTerm(term)} className="p-0.5 rounded-full hover:bg-primary/20">
                 <X className="w-3 h-3" />
               </button>
             </span>
+          ))}
+          {searchTerms.length >= 2 && (
+            <MatchToggle value={searchMatch} onChange={setSearchMatch} />
           )}
           {(activeFilters.categories || []).map(id => (
             <span key={`cat-${id}`} className="inline-flex items-center gap-1 px-2 py-0.5 text-xs bg-green-100 dark:bg-green-900/50 text-green-800 dark:text-green-300 rounded-full">
@@ -119,6 +119,12 @@ const ScopeBar: React.FC = () => {
               </button>
             </span>
           ))}
+          {(activeFilters.tags || []).length >= 2 && (
+            <MatchToggle
+              value={activeFilters.tagMatch ?? 'any'}
+              onChange={mode => setActiveFilters({ ...activeFilters, tagMatch: mode })}
+            />
+          )}
           {(activeFilters.status || []).map(s => (
             <span key={`st-${s}`} className="inline-flex items-center gap-1 px-2 py-0.5 text-xs bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 rounded-full">
               {STATUS_FILTER_LABELS[s as StatusFilterValue] || s}

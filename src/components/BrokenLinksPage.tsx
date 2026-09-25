@@ -24,7 +24,8 @@ const BrokenLinksPage: React.FC = () => {
     updateBookmark,
     batchDeleteBookmarks,
     getFilteredBookmarks,
-    searchQuery,
+    searchTerms,
+    searchMatch,
     activeFilters,
     sortBy,
     sortOrder,
@@ -35,7 +36,7 @@ const BrokenLinksPage: React.FC = () => {
 
   const linkCheckQueue = useMemo(
     () => buildLinkCheckQueue(getFilteredBookmarks(), settings),
-    [bookmarks, settings, searchQuery, activeFilters, sortBy, sortOrder, categories]
+    [bookmarks, settings, searchTerms, searchMatch, activeFilters, sortBy, sortOrder, categories]
   );
 
   const brokenBookmarks = bookmarks.filter(b => b.status === 'dead');
