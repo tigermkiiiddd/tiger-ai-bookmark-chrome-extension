@@ -1,5 +1,6 @@
 node_modules
 dist/
+dist-firefox/
 _reference/
 
 # Local env and secrets

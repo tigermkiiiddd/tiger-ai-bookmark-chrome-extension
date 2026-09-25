@@ -1,4 +1,4 @@
-// Background Script - Service Worker
+// Background Script：Chrome 为 Service Worker；Firefox 为 event page（有 DOM，无 offscreen API）
 import type { ChromeMessage, Bookmark, Settings, AIAnalysisResult, SyncOptions, BookmarkSyncResult, CaptureSEOData, PageAnalysis } from './types/index.js';
 import { bookmarkStorage } from './core/storage/bookmarks.js';
 import { chromeStorage } from './core/storage/chrome.js';
@@ -20,6 +20,7 @@ import {
 import { buildCategoryArchiveContext } from './utils/buildCategoryArchiveContext.js';
 import { categoryStorage } from './core/storage/categories.js';
 import { enrichBookmarkWithAI } from './utils/bookmarkAiEnrich.js';
+import { compressImageWithCanvas } from './utils/imageCompress.js';
 
 // ═══════════════════════════════════════════
 // Screenshot Service (runs in Service Worker)
@@ -89,6 +90,23 @@ async function compressInOffscreen(dataUrl: string): Promise<string> {
         }
       }
     );
+  });
+}
+
+/** Chrome 才有 offscreen API；Firefox 没有但 background 是带 DOM 的 event page。 */
+function isOffscreenSupported(): boolean {
+  return typeof chrome.offscreen?.createDocument === 'function';
+}
+
+/** 压缩截图 dataUrl：Chrome 走 offscreen document，Firefox 直接在后台页 Canvas 压缩。 */
+async function compressThumbnail(dataUrl: string): Promise<string> {
+  if (isOffscreenSupported()) return compressInOffscreen(dataUrl);
+  return compressImageWithCanvas({
+    dataUrl,
+    maxWidth: THUMBNAIL_WIDTH,
+    maxHeight: THUMBNAIL_HEIGHT,
+    quality: THUMBNAIL_QUALITY,
+    mimeType: 'image/webp',
   });
 }
 
@@ -256,7 +274,7 @@ async function handleCaptureUrl(
         });
         let compressed = dataUrl;
         try {
-          compressed = await compressInOffscreen(dataUrl);
+          compressed = await compressThumbnail(dataUrl);
         } catch (e) {
           console.warn('[Screenshot] 压缩失败，使用原图:', e);
         }
@@ -404,7 +422,7 @@ async function handleExtractPageContentForAI(
           quality: 85,
         });
         try {
-          screenshotDataUrl = await compressInOffscreen(dataUrl);
+          screenshotDataUrl = await compressThumbnail(dataUrl);
         } catch (error) {
           console.warn('[AIPageLoad] 截图压缩失败，使用原图:', error);
           screenshotDataUrl = dataUrl;
@@ -456,7 +474,7 @@ async function handleCaptureActiveTab(tabId?: number): Promise<{ success: boolea
 
     let compressed = dataUrl;
     try {
-      compressed = await compressInOffscreen(dataUrl);
+      compressed = await compressThumbnail(dataUrl);
     } catch (e) {
       console.warn('[Screenshot] 压缩失败，使用原图:', e);
     }
@@ -556,7 +574,13 @@ const MESSAGE_ROUTES: Record<string, MessageRoute> = {
   PAUSE_LINK_CHECK: { kind: 'promise-data', run: () => handlePauseLinkCheck() },
   RESUME_LINK_CHECK: { kind: 'promise-data', run: () => handleResumeLinkCheck() },
   STOP_LINK_CHECK: { kind: 'promise-data', run: () => handleStopLinkCheck() },
-  COMPRESS_IMAGE: { kind: 'pass-through' },
+  COMPRESS_IMAGE: isOffscreenSupported()
+    ? { kind: 'pass-through' }
+    : {
+        // Firefox：无 offscreen document 接收该消息，由后台页直接压缩响应
+        kind: 'promise-data',
+        run: (payload) => compressImageWithCanvas(payload),
+      },
   // 已废弃：使用 BATCH_CHECK_LINKS 替代
   CHECK_BROKEN_LINKS: { kind: 'sync', run: () => ({ success: true, brokenLinks: [] }) },
   GET_BOOKMARKS: { kind: 'promise-data', run: (payload) => handleGetBookmarks(payload) },
@@ -1097,7 +1121,6 @@ async function handleStopLinkCheck(): Promise<{ success: boolean }> {
 async function handleRecompressThumbnails(payload?: { batchSize?: number }): Promise<{
   success: boolean; processed: number; total: number; error?: string
 }> {
-  await ensureOffscreen();
   const bookmarks = await bookmarkStorage.getBookmarks();
   const toProcess = bookmarks.filter((b: Bookmark) => b.imagePreviewUrl);
   let processed = 0;
@@ -1107,7 +1130,7 @@ async function handleRecompressThumbnails(payload?: { batchSize?: number }): Pro
     const batch = toProcess.slice(i, i + batchSize);
     await Promise.all(batch.map(async (bookmark: Bookmark) => {
       try {
-        const compressed = await compressInOffscreen(bookmark.imagePreviewUrl!);
+        const compressed = await compressThumbnail(bookmark.imagePreviewUrl!);
         await bookmarkStorage.updateBookmark(bookmark.id, {
           imagePreviewUrl: compressed,
           imagePreviewUpdatedAt: Date.now(),
