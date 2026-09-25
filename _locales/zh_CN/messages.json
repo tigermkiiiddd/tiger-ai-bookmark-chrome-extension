@@ -710,6 +710,15 @@
   "settingsAiMaxContextTokensHint": {
     "message": "智能整理在上游 usage 达到该值的 80% 时触发上下文压缩；留空按 131072（128k）处理，且上游报上下文超限时会强制压缩重试。请按模型真实上限填写。"
   },
+  "settingsAiMaxConcurrent": {
+    "message": "并发上限"
+  },
+  "settingsAiMaxConcurrentPlaceholder": {
+    "message": "留空自动：本机端点 1，云端 3"
+  },
+  "settingsAiMaxConcurrentHint": {
+    "message": "批量 AI 更新时同时在途的请求数上限。本地单卡/单实例推理建议填 1；云端按供应商限额填写。请求之间仍会按「AI 处理间隔」错峰发射，不会瞬时齐发。"
+  },
   "organizeTitle": {
     "message": "智能整理"
   },

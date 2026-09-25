@@ -3,7 +3,13 @@
  * 纯函数，不依赖引擎与存储；settings 存储（core/storage）与桥接层（core/ai）共用。
  */
 import type { AIProviderConfig, Settings } from '../../types/index.js';
-import { DEFAULT_BASE_URL, DEFAULT_MODEL, type AIConfig } from './config.js';
+import {
+  DEFAULT_BASE_URL,
+  DEFAULT_MODEL,
+  MAX_CONCURRENCY_CAP,
+  resolveEndpointConcurrency,
+  type AIConfig,
+} from './config.js';
 
 /** 兼容迁移期固定 ID：旧版扁平字段合成的首个供应商，保证跨设备/跨读取稳定 */
 export const LEGACY_PROVIDER_ID = 'default';
@@ -39,6 +45,8 @@ function sanitizeProvider(raw: unknown): AIProviderConfig | null {
 
   const model = typeof p.model === 'string' ? p.model.trim() : '';
   const maxContext = Number(p.maxContextTokens);
+  // 并发声明：非整数/越界直接丢弃（回落端点推断），1~cap 内的整数保留
+  const maxConcurrent = Number(p.maxConcurrent);
   return {
     id: p.id,
     name: (isNonEmptyString(p.name) ? p.name : model || p.baseUrl).trim(),
@@ -46,6 +54,9 @@ function sanitizeProvider(raw: unknown): AIProviderConfig | null {
     apiKey: typeof p.apiKey === 'string' ? p.apiKey : '',
     model: model || DEFAULT_MODEL,
     ...(Number.isFinite(maxContext) && maxContext > 0 ? { maxContextTokens: maxContext } : {}),
+    ...(Number.isInteger(maxConcurrent) && maxConcurrent >= 1 && maxConcurrent <= MAX_CONCURRENCY_CAP
+      ? { maxConcurrent }
+      : {}),
   };
 }
 
@@ -121,6 +132,13 @@ export function resolveActiveAIConfig(settings: Settings | undefined | null): AI
     baseUrl: (provider.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ''),
     model: provider.model || DEFAULT_MODEL,
   };
+}
+
+/** 当前生效供应商的声明并发上限（编排层据此计算批量 worker 池大小） */
+export function resolveActiveConcurrency(settings: Settings | undefined | null): number {
+  const provider = resolveActiveProvider(settings)
+    ?? providerFromLegacy((settings ?? {}) as Settings & LegacyAISettings);
+  return resolveEndpointConcurrency(provider.maxConcurrent, provider.baseUrl || DEFAULT_BASE_URL);
 }
 
 /** AI 是否已配置：沿用旧版「API Key 非空」门控语义（本地免 Key 供应商仍需填任意字符） */

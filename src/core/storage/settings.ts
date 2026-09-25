@@ -16,7 +16,6 @@ export class SettingsStorageService {
     aiAutoTagging: true,
     syncDirection: 'bidirectional',
     aiProcessingDelay: 3000,
-    aiMaxConcurrent: 1,
     aiRateLimitMode: 'balanced',
     linkCheckSkipRecently: false,
     linkCheckSkipPeriod: '1m',
@@ -186,11 +185,6 @@ export class SettingsStorageService {
       // 验证AI处理间隔
       if (typeof settings.aiProcessingDelay === 'number' && settings.aiProcessingDelay >= 1000) {
         validated.aiProcessingDelay = settings.aiProcessingDelay;
-      }
-
-      // 验证最大并发数
-      if (typeof settings.aiMaxConcurrent === 'number' && settings.aiMaxConcurrent >= 1 && settings.aiMaxConcurrent <= 5) {
-        validated.aiMaxConcurrent = settings.aiMaxConcurrent;
       }
 
       // 验证速率限制模式

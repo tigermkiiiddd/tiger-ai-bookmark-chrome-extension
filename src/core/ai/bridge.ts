@@ -85,7 +85,14 @@ export class AIBridge {
     settings: Settings,
     messages: ChatMessage[],
     tools: ToolDefinition[],
-    opts?: { temperature?: number; maxTokens?: number; systemPrompt?: string; signal?: AbortSignal }
+    opts?: {
+      temperature?: number;
+      maxTokens?: number;
+      systemPrompt?: string;
+      signal?: AbortSignal;
+      sessionID?: string;
+      onDelta?: (delta: { reasoning?: string; content?: string }) => void;
+    }
   ): Promise<ChatCompletionMessage> {
     await this.ensureReady(settings);
     return aiChatService.chatWithTools(messages, tools, opts);

@@ -22,6 +22,7 @@ export {
   normalizeAIProviders,
   resolveActiveProvider,
   resolveActiveAIConfig,
+  resolveActiveConcurrency,
   isAIConfigured,
   LEGACY_PROVIDER_ID,
 } from './providers.js';

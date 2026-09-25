@@ -182,23 +182,44 @@ const AIProviderManager: React.FC = () => {
         />
       </div>
 
-      <div>
-        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-          {t('settingsAiMaxContextTokens')}
-        </label>
-        <input
-          type="number"
-          min={512}
-          step={512}
-          value={d.maxContextTokens ?? ''}
-          onChange={(e) => {
-            const v = e.target.value.trim();
-            setDraft({ ...d, maxContextTokens: v === '' ? undefined : Number(v) });
-          }}
-          placeholder={t('settingsAiMaxContextTokensPlaceholder')}
-          className={inputClass}
-        />
-        <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">{t('settingsAiMaxContextTokensHint')}</p>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+            {t('settingsAiMaxContextTokens')}
+          </label>
+          <input
+            type="number"
+            min={512}
+            step={512}
+            value={d.maxContextTokens ?? ''}
+            onChange={(e) => {
+              const v = e.target.value.trim();
+              setDraft({ ...d, maxContextTokens: v === '' ? undefined : Number(v) });
+            }}
+            placeholder={t('settingsAiMaxContextTokensPlaceholder')}
+            className={inputClass}
+          />
+          <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">{t('settingsAiMaxContextTokensHint')}</p>
+        </div>
+        <div>
+          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+            {t('settingsAiMaxConcurrent')}
+          </label>
+          <input
+            type="number"
+            min={1}
+            max={16}
+            step={1}
+            value={d.maxConcurrent ?? ''}
+            onChange={(e) => {
+              const v = e.target.value.trim();
+              setDraft({ ...d, maxConcurrent: v === '' ? undefined : Number(v) });
+            }}
+            placeholder={t('settingsAiMaxConcurrentPlaceholder')}
+            className={inputClass}
+          />
+          <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">{t('settingsAiMaxConcurrentHint')}</p>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-3">

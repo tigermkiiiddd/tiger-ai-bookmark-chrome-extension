@@ -137,6 +137,11 @@ export interface AIProviderConfig {
   model: string;
   /** 模型最大上下文(tokens)：智能整理按 80% 触发压缩，按实际模型填写 */
   maxContextTokens?: number;
+  /**
+   * 端点声明并发上限：批量 AI 更新时在途请求的最大数。
+   * 本地单 slot 推理端点填 1；留空按端点推断（本机 1、云端 3）。
+   */
+  maxConcurrent?: number;
 }
 
 export interface Settings {
@@ -147,8 +152,8 @@ export interface Settings {
   aiProviders?: AIProviderConfig[];
   /** 当前生效的供应商 ID */
   aiActiveProviderId?: string;
+  /** 批量 AI 更新的相邻请求最小间隔(ms)：与端点并发上限共同决定发射节奏 */
   aiProcessingDelay?: number;
-  aiMaxConcurrent?: number;
   aiRateLimitMode?: 'conservative' | 'balanced' | 'aggressive';
   autoAnalysis?: boolean;
   enableChromeSync?: boolean;

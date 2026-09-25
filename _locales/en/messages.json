@@ -710,6 +710,15 @@
   "settingsAiMaxContextTokensHint": {
     "message": "Smart Organize compacts the chat context when upstream usage reaches 80% of this value; it also force-compacts and retries if the provider reports a context overflow. Defaults to 131072 (128k) if empty — set your model's real limit."
   },
+  "settingsAiMaxConcurrent": {
+    "message": "Concurrency Limit"
+  },
+  "settingsAiMaxConcurrentPlaceholder": {
+    "message": "Auto if empty: local 1, cloud 3"
+  },
+  "settingsAiMaxConcurrentHint": {
+    "message": "Max in-flight requests during batch AI updates. Use 1 for single-slot local inference; set per your provider's quota for cloud endpoints. Requests are still staggered by the AI processing delay — they never fire all at once."
+  },
   "organizeTitle": {
     "message": "Smart Organize"
   },

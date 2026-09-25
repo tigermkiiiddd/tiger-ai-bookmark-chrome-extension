@@ -11,8 +11,11 @@ import {
   DEFAULT_MODEL,
   DEFAULT_REASONING_EFFORT,
   DEFAULT_MAX_OUTPUT_TOKENS,
+  THINKING_BUDGET_RATIO,
   unreachableMessage,
   isLocalBaseUrl,
+  isOpenCodeBaseUrl,
+  newUniqueId,
 } from './config.js';
 import type {
   AIConfig,
@@ -27,6 +30,49 @@ export type { AIConfig, TagSuggestion } from './config.js';
 type OutputLanguage = string;
 const PERSONA_TARGET_LENGTH = 30;
 const CATEGORY_REASON_TARGET_LENGTH = 40;
+
+/**
+ * 请求头：基础认证之外，OpenCode Zen/Go（opencode.ai）自 2026-09-05 起强制要求
+ * x-opencode-session（稳定的每会话 ID）等头，缺失会被网关拒绝（404）。
+ * User-Agent 为浏览器受限头无法自定义；网关仅将剩余头用于路由与统计，可缺省。
+ */
+function buildRequestHeaders(baseUrl: string, apiKey: string, sessionId?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'Authorization': `Bearer ${apiKey}`,
+  };
+  if (isOpenCodeBaseUrl(baseUrl)) {
+    headers['x-opencode-session'] = sessionId || newUniqueId('ses');
+    headers['x-opencode-request'] = newUniqueId('req');
+    headers['x-opencode-client'] = 'chrome-extension';
+  }
+  return headers;
+}
+
+/** 读取错误响应体：先文本再尝试 JSON（body 只能读一次），非 JSON 也保留片段供诊断 */
+async function readHttpErrorDetail(res: Response): Promise<string> {
+  let raw = '';
+  try { raw = await res.text(); } catch { /* ignore */ }
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const d = JSON.parse(trimmed);
+    const msg = d?.error?.message ?? d?.message ?? (typeof d?.error === 'string' ? d.error : undefined);
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+    return trimmed.slice(0, 400);
+  } catch { /* 非 JSON（HTML/纯文本） */ }
+  return trimmed.replace(/\s+/g, ' ').slice(0, 200);
+}
+
+/** 状态码 + 上游详情 + 请求地址合成一句可操作的报错；404 额外提示 Base URL 拼接问题 */
+function describeHttpError(status: number, detail: string, url: string): string {
+  const head = `请求失败 (${status}): ${detail || '服务器未返回错误详情'} @ ${url}`;
+  if (status !== 404) return head;
+  const hint = url.includes('/v1/v1/')
+    ? 'Base URL 末尾已含 /v1 导致路径重复，请去掉后再试'
+    : '请检查 Base URL 与模型名称';
+  return `${head}（提示：${hint}）`;
+}
 
 const AI_ANALYSIS_SCHEMA: JSONSchema = {
   type: 'object',
@@ -195,6 +241,7 @@ export class AIService {
               'Analyze bookmark content and return hierarchical tag paths only. Every tag string MUST use "/" (e.g. "漫画/奇幻/魔法"). Flat single-word tags are forbidden except at most 2 domain roots. Reuse paths from existing_tag_tree when possible. Do NOT create a tag with the same leaf name under a different parent if that leaf already exists in the tree.',
             schema: AI_ANALYSIS_SCHEMA,
           },
+          validate: text => this.validateAnalysisObject(text),
         });
         return this.parseAnalysisResult(response, url);
       } catch (error) {
@@ -217,6 +264,11 @@ export class AIService {
         name: 'suggest_tag_cleanup',
         description: 'Analyze tags for cleanup. Prioritize suggesting hierarchy for flat tags (e.g. "魔法" → "漫画/魔法").',
         schema: TAG_SUGGESTIONS_SCHEMA,
+      },
+      validate: text => {
+        const parsed = this.parseJSON(text);
+        const suggestions = Array.isArray(parsed) ? parsed : (parsed as any)?.suggestions;
+        if (!Array.isArray(suggestions)) throw new Error('返回内容不含建议数组');
       },
     });
     return this.parseTagSuggestionResult(response);
@@ -248,14 +300,20 @@ export class AIService {
 
   private async callAPI(
     userPrompt: string,
-    opts?: { temperature?: number; maxTokens?: number; systemPrompt?: string; structuredOutput?: StructuredOutputConfig }
+    opts?: {
+      temperature?: number;
+      maxTokens?: number;
+      systemPrompt?: string;
+      structuredOutput?: StructuredOutputConfig;
+      /** 结构化校验：返回文本必须能解析为预期的 JSON 形状，否则视为该模式本次输出无效 */
+      validate?: (text: string) => void;
+    }
   ): Promise<string> {
     if (!this.config) throw new Error('AI服务未初始化');
 
     const defaultMaxRetries = 3;
     const baseDelay = 1000;
-    // 本地端点不设超时：能建立连接就说明服务在运行，响应慢只是模型在推理；云端保持 30 秒
-    const timeout = isLocalBaseUrl(this.config.baseUrl) ? 0 : 30000;
+    // 不设请求超时：思考型模型推理可达数分钟，固定超时会掐死长思考
     const modes = this.getModes(opts?.structuredOutput);
     let lastError: Error | null = null;
 
@@ -272,38 +330,25 @@ export class AIService {
     for (const mode of modes) {
       const maxRetries = defaultMaxRetries;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const controller = new AbortController();
-      const timer = timeout > 0 ? setTimeout(() => controller.abort(), timeout) : undefined;
-
       try {
         console.log(`🚀 调用 AI API [mode=${mode}] (尝试 ${attempt + 1}/${maxRetries + 1})`);
 
         const url = `${this.config.baseUrl}/v1/chat/completions`;
         const res = await fetch(url, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${this.config.apiKey}`,
-          },
+          headers: buildRequestHeaders(this.config.baseUrl, this.config.apiKey),
           body: JSON.stringify(this.buildRequestBody(messages, opts, mode)),
-          signal: controller.signal,
         });
 
-        clearTimeout(timer);
-
         if (!res.ok) {
-          let errText = '';
-          try {
-            const d = await res.json();
-            errText = d.error?.message || JSON.stringify(d.error || d);
-          } catch { /* ignore */ }
+          const errText = await readHttpErrorDetail(res);
 
           console.warn(`❌ AI API [mode=${mode}] HTTP ${res.status}: ${errText || '(无详情)'}`);
 
           if (opts?.structuredOutput && this.isStructuredOutputUnsupported(res.status, errText, mode)) {
             console.warn(`   → 结构化输出模式 "${mode}" 不受支持，切换到下一模式`);
             this.unsupportedModes.add(mode);
-            lastError = new Error(this.statusMessage(res.status, errText));
+            lastError = new Error(this.statusMessage(res.status, errText, url));
             break;
           }
 
@@ -313,18 +358,37 @@ export class AIService {
             await new Promise(r => setTimeout(r, delay));
             continue;
           }
-          throw new Error(this.statusMessage(res.status, errText));
+          throw new Error(this.statusMessage(res.status, errText, url));
         }
 
         const data = await res.json();
         const text = this.extractResponseText(data, mode);
         if (!text) throw new Error('AI返回空结果');
 
+        if (opts?.validate) {
+          try {
+            opts.validate(text);
+          } catch (parseError) {
+            const parseMsg = (parseError as Error).message || '结构化校验失败';
+            lastError = parseError as Error;
+            console.warn(`❌ AI API [mode=${mode}] 返回内容不是有效结构化数据: ${parseMsg}`);
+
+            // 同模式重掷一次：截断/抖动经常一次重试就能修好
+            if (attempt < 1) {
+              await new Promise(r => setTimeout(r, 500));
+              continue;
+            }
+            if (opts.structuredOutput && mode !== modes[modes.length - 1]) {
+              console.warn(`   → 模式 "${mode}" 输出不稳定，本次切换到下一模式`);
+              break;
+            }
+            throw new Error(`AI返回内容无法解析为结构化数据: ${parseMsg}`);
+          }
+        }
+
         console.log(`✅ AI API调用成功 [mode=${mode}]`);
         return text;
       } catch (error) {
-        clearTimeout(timer);
-
         const msg = (error as Error).message || '';
         lastError = error as Error;
 
@@ -346,11 +410,6 @@ export class AIService {
             continue;
           }
           throw new Error(unreachableMessage(this.config!.baseUrl));
-        }
-
-        // 请求超时（仅云端有超时）：重试只会让排队更久，直接失败并说明原因
-        if (timeout > 0 && (error as Error).name === 'AbortError') {
-          throw new Error(`请求超时（${timeout / 1000}秒）：请稍后在设置页用「测试聊天」重试`);
         }
 
         if (this.isNonRetryableErrorMessage(msg)) {
@@ -402,7 +461,7 @@ export class AIService {
       model: this.config!.model,
       messages,
       temperature: opts?.temperature ?? 0.5,
-      max_tokens: opts?.maxTokens ?? 8192,
+      max_tokens: opts?.maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
     };
 
     // 本地思考型模型（Qwen3.8 等）：思考档位设为「中」，模板不识别时会被忽略，无副作用
@@ -545,13 +604,13 @@ export class AIService {
     return base * Math.pow(2, attempt) * mult;
   }
 
-  private statusMessage(status: number, detail: string): string {
+  private statusMessage(status: number, detail: string, url?: string): string {
     switch (status) {
       case 400: return `请求参数错误 (400): ${detail}`;
       case 401: return 'API密钥无效或已过期 (401)，请检查AI API配置';
       case 402: return `API余额不足或需要付费 (402)${detail ? `：${detail}` : ''}`;
       case 403: return 'API访问被拒绝 (403)，请检查权限';
-      case 404: return 'API端点不存在 (404)，请检查Base URL和模型名称';
+      case 404: return url ? describeHttpError(status, detail, url) : `API端点不存在 (404)：${detail || '请检查Base URL和模型名称'}`;
       case 429: return '请求频率过高 (429)，请稍后重试';
       case 503: return '服务暂时不可用 (503)，请稍后重试';
       default: return `请求失败 (${status}): ${detail || '未知错误'}`;
@@ -874,67 +933,50 @@ Return cleanup suggestions as a JSON array:
     throw new Error('AI返回格式错误，无法解析JSON');
   }
 
-  private parseAnalysisResult(response: string, url?: string): AIAnalysisResult {
-    try {
-      const result = this.parseJSON(response);
-      const rawCategory = typeof result.category === 'string' && result.category.trim()
-        ? result.category.trim()
-        : '其他';
-      const decision = ['reuse', 'extend', 'create'].includes(result.categoryDecision)
-        ? result.categoryDecision
-        : undefined;
-
-      const rawTags = Array.isArray(result.tags)
-        ? result.tags.slice(0, 22).filter((t: any) => typeof t === 'string' && t.trim())
-        : [];
-      const normalizedCategory = normalizeCategoryPath(rawCategory);
-      const normalizedTags = this.normalizeHierarchicalTags(rawTags, normalizedCategory);
-      const slashCount = normalizedTags.filter(t => t.includes('/')).length;
-      if (rawTags.length > 0 && slashCount < Math.min(10, normalizedTags.length - 2)) {
-        console.warn(
-          `[AIService] 层级标签占比偏低: ${slashCount}/${normalizedTags.length} 含 "/"，已尝试 normalize`,
-          { raw: rawTags.slice(0, 8) }
-        );
-      }
-
-      const final: AIAnalysisResult = {
-        simulated_persona:
-          typeof result.simulated_persona === 'string' && result.simulated_persona.trim()
-            ? result.simulated_persona.trim()
-            : '未知用户',
-        tags: normalizedTags,
-        category: normalizedCategory,
-        categoryDecision: decision,
-        categoryReason: typeof result.categoryReason === 'string' ? result.categoryReason : undefined,
-        keywords: Array.isArray(result.keywords) ? result.keywords.slice(0, 5).filter((k: any) => typeof k === 'string' && k.trim()) : [],
-        summary: typeof result.summary === 'string' && result.summary.trim() ? result.summary.substring(0, 200) : '暂无摘要',
-      };
-      if (final.tags.length === 0) final.tags = ['通用/网页内容'];
-      return final;
-    } catch {
-      return this.parseTextResponse(response);
+  /** 结构化校验：返回内容必须是可解析的 JSON 对象（字段级兜底由 parseAnalysisResult 负责） */
+  private validateAnalysisObject(text: string): void {
+    const parsed = this.parseJSON(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('返回内容不是书签分析 JSON 对象');
     }
   }
 
-  private parseTextResponse(response: string): AIAnalysisResult {
-    const result: AIAnalysisResult = { tags: [], category: '其他', keywords: [], summary: '' };
+  private parseAnalysisResult(response: string, url?: string): AIAnalysisResult {
+    const result = this.parseJSON(response);
+    const rawCategory = typeof result.category === 'string' && result.category.trim()
+      ? result.category.trim()
+      : '其他';
+    const decision = ['reuse', 'extend', 'create'].includes(result.categoryDecision)
+      ? result.categoryDecision
+      : undefined;
 
-    const tagMatch = response.match(/标签[：:]?\s*([^\n]+)/i) || response.match(/tags[：:]?\s*([^\n]+)/i);
-    if (tagMatch) result.tags = tagMatch[1].split(/[,，、]/).map(t => t.trim()).filter(Boolean);
+    const rawTags = Array.isArray(result.tags)
+      ? result.tags.slice(0, 22).filter((t: any) => typeof t === 'string' && t.trim())
+      : [];
+    const normalizedCategory = normalizeCategoryPath(rawCategory);
+    const normalizedTags = this.normalizeHierarchicalTags(rawTags, normalizedCategory);
+    const slashCount = normalizedTags.filter(t => t.includes('/')).length;
+    if (rawTags.length > 0 && slashCount < Math.min(10, normalizedTags.length - 2)) {
+      console.warn(
+        `[AIService] 层级标签占比偏低: ${slashCount}/${normalizedTags.length} 含 "/"，已尝试 normalize`,
+        { raw: rawTags.slice(0, 8) }
+      );
+    }
 
-    const catMatch = response.match(/分类[：:]?\s*([^\n]+)/i) || response.match(/category[：:]?\s*([^\n]+)/i);
-    if (catMatch) result.category = catMatch[1].trim();
-
-    const kwMatch = response.match(/关键词[：:]?\s*([^\n]+)/i) || response.match(/keywords[：:]?\s*([^\n]+)/i);
-    if (kwMatch) result.keywords = kwMatch[1].split(/[,，、]/).map(k => k.trim()).filter(Boolean);
-
-    const sumMatch = response.match(/摘要[：:]?\s*([^\n]+)/i) || response.match(/summary[：:]?\s*([^\n]+)/i);
-    result.summary = sumMatch ? sumMatch[1].trim() : response.substring(0, 100).replace(/[\n\r]/g, ' ').trim();
-
-    if (result.tags.length === 0) result.tags = ['通用/文本解析', '通用/需要优化'];
-    if (!result.summary) result.summary = '文本解析模式，建议检查AI响应格式';
-    result.simulated_persona = '文本解析用户';
-    return result;
+    const final: AIAnalysisResult = {
+      simulated_persona:
+        typeof result.simulated_persona === 'string' && result.simulated_persona.trim()
+          ? result.simulated_persona.trim()
+          : '未知用户',
+      tags: normalizedTags,
+      category: normalizedCategory,
+      categoryDecision: decision,
+      categoryReason: typeof result.categoryReason === 'string' ? result.categoryReason : undefined,
+      keywords: Array.isArray(result.keywords) ? result.keywords.slice(0, 5).filter((k: any) => typeof k === 'string' && k.trim()) : [],
+      summary: typeof result.summary === 'string' && result.summary.trim() ? result.summary.substring(0, 200) : '暂无摘要',
+    };
+    if (final.tags.length === 0) final.tags = ['通用/网页内容'];
+    return final;
   }
 
   private parseTagSuggestionResult(response: string): TagSuggestion[] {
@@ -1007,11 +1049,24 @@ export interface ChatCompletionMessage {
   reasoningContent?: string;
   /** 上游返回的真实 token 占用（用于上下文压缩判断） */
   usage?: AIUsage;
+  /** 本地测算思考将吃满输出预算，流被提前中止（正文/工具调用为空，上层走「思考过长」兜底） */
+  reasoningTruncated?: boolean;
+}
+
+/**
+ * 本地思考 token 估算（宁高勿低）：CJK 字符按约 1 token/字，其余按约 3 字符/token。
+ * 仅用于流式中实时判定思考是否将吃满输出预算，不用于计费展示。
+ */
+function estimateReasoningTokens(text: string): number {
+  const cjk = (text.match(/[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]/g) ?? []).length;
+  return Math.ceil(cjk + (text.length - cjk) / 3);
 }
 
 export class AIChatService {
   private static instance: AIChatService;
   private config: AIConfig | null = null;
+  /** 记录不支持 stream_options.include_usage 的端点：后续请求去掉该参数（代价是 usage 统计缺失） */
+  private streamOptionsUnsupported = new Set<string>();
 
   public static getInstance(): AIChatService {
     if (!AIChatService.instance) {
@@ -1039,14 +1094,22 @@ export class AIChatService {
   async chatWithTools(
     messages: ChatMessage[],
     tools: ToolDefinition[],
-    opts?: { temperature?: number; maxTokens?: number; systemPrompt?: string; signal?: AbortSignal }
+    opts?: {
+      temperature?: number;
+      maxTokens?: number;
+      systemPrompt?: string;
+      signal?: AbortSignal;
+      sessionID?: string;
+      /** 流式增量回调：每收到一段思考/正文就触发（工具调用参数不回调，调用方自行节流 UI 更新） */
+      onDelta?: (delta: { reasoning?: string; content?: string }) => void;
+    }
   ): Promise<ChatCompletionMessage> {
     if (!this.config) throw new Error('AI服务未初始化');
 
     const defaultMaxRetries = 2;
     const baseDelay = 1000;
-    // 本地端点不设超时：能建立连接就说明服务在运行；云端保持 60 秒
-    const timeout = isLocalBaseUrl(this.config.baseUrl) ? 0 : 60000;
+    // 不设请求超时：思考型模型推理可达数分钟，固定超时会掐死长思考；
+    // 唯一的中止途径是用户手动停止（opts.signal），本地与云端一致
 
     const bodyMessages = messages.map(m => {
       const base: Record<string, unknown> = { role: m.role, content: m.content };
@@ -1069,14 +1132,23 @@ export class AIChatService {
       bodyMessages.unshift({ role: 'system', content: opts.systemPrompt });
     }
 
+    const maxTokens = opts?.maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+    // 流式输出：边收边在本地测算思考 token，正文开始前发现思考将吃满预算就提前中止，
+    // 已生成的思考交由上层「思考过长」兜底，避免整轮预算被推理吞光后空手而归
     const body: Record<string, unknown> = {
       model: this.config.model,
       messages: bodyMessages,
       temperature: opts?.temperature ?? 0.3,
-      max_tokens: opts?.maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      max_tokens: maxTokens,
+      stream: true,
       // 云端 API 默认思考档位「中」：OpenAI 兼容字段，不识别的网关会忽略，无副作用
       reasoning_effort: DEFAULT_REASONING_EFFORT,
     };
+    // 流式末包携带 usage（部分网关不支持该参数，按 streamOptionsUnsupported 降级）
+    const useStreamOptions = !this.streamOptionsUnsupported.has(this.config.baseUrl);
+    if (useStreamOptions) {
+      body.stream_options = { include_usage: true };
+    }
 
     // 本地思考型模型（Qwen3.8 等）：模板按 chat_template_kwargs 控制思考档位
     if (isLocalBaseUrl(this.config.baseUrl)) {
@@ -1089,8 +1161,7 @@ export class AIChatService {
 
     for (let attempt = 0; attempt <= defaultMaxRetries; attempt++) {
       const controller = new AbortController();
-      const timer = timeout > 0 ? setTimeout(() => controller.abort(), timeout) : undefined;
-      // 外部信号（用户停止）与内部超时共用同一个 controller
+      // 外部信号（用户停止）是唯一的请求中止来源
       const onExternalAbort = () => controller.abort();
       opts?.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
@@ -1098,22 +1169,20 @@ export class AIChatService {
         const url = `${this.config.baseUrl}/v1/chat/completions`;
         const res = await fetch(url, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${this.config.apiKey}`,
-          },
+          headers: buildRequestHeaders(this.config.baseUrl, this.config.apiKey, opts?.sessionID),
           body: JSON.stringify(body),
           signal: controller.signal,
         });
 
-        clearTimeout(timer);
-
         if (!res.ok) {
-          let errText = '';
-          try {
-            const d = await res.json();
-            errText = d.error?.message || JSON.stringify(d.error || d);
-          } catch { /* ignore */ }
+          const errText = await readHttpErrorDetail(res);
+
+          // 网关不认识 stream_options（400 报错点名该参数）：记住后去掉重试
+          if (res.status === 400 && useStreamOptions && errText.includes('stream_options')) {
+            this.streamOptionsUnsupported.add(this.config.baseUrl);
+            console.warn('⚠️ 端点不支持 stream_options.include_usage，去掉后重试（本轮 usage 统计缺失）');
+            continue;
+          }
 
           if (this.shouldRetry(res.status) && attempt < defaultMaxRetries) {
             const delay = baseDelay * Math.pow(2, attempt);
@@ -1121,26 +1190,106 @@ export class AIChatService {
             await new Promise(r => setTimeout(r, delay));
             continue;
           }
-          throw new Error(`AI Agent 请求失败 (${res.status}): ${errText || '未知错误'}`);
+          throw new Error(describeHttpError(res.status, errText, url));
         }
 
-        const data = await res.json();
-        const message = data.choices?.[0]?.message;
-        const content = message?.content ?? null;
-        const reasoningContent = message?.reasoning_content ?? undefined;
-        const rawToolCalls = message?.tool_calls || [];
-        const toolCalls: ToolCall[] = rawToolCalls.map((tc: any) => ({
-          id: tc.id || `call_${Date.now()}`,
-          type: tc.type || 'function',
-          function: {
-            name: tc.function?.name || '',
-            arguments: tc.function?.arguments || '{}',
-          },
-        }));
+        // ─── SSE 流式读取：增量聚合正文 / 思考 / 工具调用，并实时测算思考预算 ───
+        const reader = res.body?.getReader();
+        if (!reader) throw new Error('SSE_STREAM_INTERRUPTED');
 
-        return { content, toolCalls, reasoningContent, usage: data.usage };
+        const decoder = new TextDecoder();
+        const thinkingBudget = Math.floor(maxTokens * THINKING_BUDGET_RATIO);
+        let buffer = '';
+        let content = '';
+        let reasoning = '';
+        let usage: AIUsage | undefined;
+        let overBudget = false;
+        let streamBroken = false;
+        const toolAcc = new Map<number, { id: string; name: string; args: string }>();
+
+        while (true) {
+          let readResult: ReadableStreamReadResult<Uint8Array>;
+          try {
+            readResult = await reader.read();
+          } catch {
+            // 本地提前掐断会引发这里的读取异常；其余视为网络层中断
+            if (overBudget) break;
+            streamBroken = true;
+            break;
+          }
+          if (readResult.done) {
+            buffer += decoder.decode();
+            break;
+          }
+          buffer += decoder.decode(readResult.value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:')) continue; // 空行 / 心跳注释
+            const payload = trimmed.slice(5).trim();
+            if (payload === '[DONE]') continue;
+            let chunk: any;
+            try {
+              chunk = JSON.parse(payload);
+            } catch {
+              continue; // 网关混入的非 JSON 行，跳过
+            }
+            if (chunk.usage) usage = chunk.usage;
+            const delta = chunk.choices?.[0]?.delta;
+            if (!delta) continue;
+            // DeepSeek 系为 reasoning_content，OpenRouter 系为 reasoning
+            if (delta.reasoning_content) reasoning += delta.reasoning_content;
+            else if (delta.reasoning) reasoning += delta.reasoning;
+            if (delta.content) content += delta.content;
+            const deltaReasoning = delta.reasoning_content ?? delta.reasoning;
+            if ((deltaReasoning || delta.content) && opts?.onDelta) {
+              opts.onDelta({ reasoning: deltaReasoning || undefined, content: delta.content || undefined });
+            }
+            if (Array.isArray(delta.tool_calls)) {
+              for (const tcd of delta.tool_calls) {
+                const idx = typeof tcd.index === 'number' ? tcd.index : 0;
+                const acc = toolAcc.get(idx) ?? { id: '', name: '', args: '' };
+                if (tcd.id) acc.id = tcd.id;
+                if (tcd.function?.name) acc.name += tcd.function.name;
+                if (tcd.function?.arguments) acc.args += tcd.function.arguments;
+                toolAcc.set(idx, acc);
+              }
+            }
+          }
+
+          // 思考预算实时测算：正文与工具调用均未开始、思考估算已达预算 → 提前中止
+          if (!content && toolAcc.size === 0 && estimateReasoningTokens(reasoning) >= thinkingBudget) {
+            overBudget = true;
+            console.warn(
+              `[AI Agent] 思考 token 本地估算已达预算 ${thinkingBudget}/${maxTokens}，提前中止等待正文`
+            );
+            reader.cancel().catch(() => {});
+            break;
+          }
+        }
+
+        if (streamBroken) {
+          throw new Error('SSE_STREAM_INTERRUPTED');
+        }
+
+        const toolCalls: ToolCall[] = Array.from(toolAcc.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([, acc]) => ({
+            id: acc.id || `call_${Date.now()}`,
+            type: 'function' as const,
+            function: { name: acc.name, arguments: acc.args || '{}' },
+          }));
+
+        return {
+          content: content || null,
+          toolCalls,
+          reasoningContent: reasoning || undefined,
+          usage,
+          reasoningTruncated: overBudget || undefined,
+        };
       } catch (error) {
-        clearTimeout(timer);
         opts?.signal?.removeEventListener('abort', onExternalAbort);
         const msg = (error as Error).message || '';
 
@@ -1149,9 +1298,14 @@ export class AIChatService {
           throw new DOMException('Aborted by user', 'AbortError');
         }
 
-        // 请求超时（仅云端有超时）：重试只会让排队更久，直接失败
-        if (timeout > 0 && (error as Error).name === 'AbortError') {
-          throw new Error(`AI Agent 请求超时（${timeout / 1000}秒）`);
+        // SSE 流读到一半断开：重试整轮 1 次（生成会重来，agent 循环可容忍）
+        if (msg.includes('SSE_STREAM_INTERRUPTED')) {
+          if (attempt < 1) {
+            console.log('⏳ AI Agent 响应流中断，1000ms后重试 1 次...');
+            await new Promise(r => setTimeout(r, 1000));
+            continue;
+          }
+          throw new Error('AI Agent 连接在响应中途断开');
         }
 
         // 服务不可达时退避重试无意义，最多重试 1 次快速失败
@@ -1197,10 +1351,7 @@ export async function testAIConnection(
   try {
     const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${cfg.apiKey || ''}`,
-      },
+      headers: buildRequestHeaders(baseUrl, cfg.apiKey || ''),
       body: JSON.stringify({
         model: cfg.model || DEFAULT_MODEL,
         messages: [{ role: 'user', content: 'Reply with exactly: pong' }],
@@ -1214,11 +1365,7 @@ export async function testAIConnection(
     const latencyMs = Date.now() - started;
 
     if (!res.ok) {
-      let detail = '';
-      try {
-        const d = await res.json();
-        detail = d.error?.message || JSON.stringify(d.error || d);
-      } catch { /* ignore */ }
+      const detail = await readHttpErrorDetail(res);
       return {
         ok: false,
         messageKey: 'settingsTestHttpError',
