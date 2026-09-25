@@ -23,6 +23,7 @@ export type OrganizerActionType =
   | 'restore_bookmarks'
   | 'delete_bookmarks'
   | 'set_ratings'
+  | 'enrich_bookmarks'
   // 委托给标签工具的动作类型（撤销逻辑在 organizerSlice 统一处理）
   | 'rename_tag'
   | 'merge_tags'

@@ -20,7 +20,8 @@ import {
 } from '../../utils/categoryTreeBuilder';
 import type { Bookmark, Category, Tag } from '../../types';
 import type { OrganizerAction } from '../../types/organizer';
-import { MAX_BATCH, MAX_DELETE_BATCH } from './constants';
+import { MAX_BATCH, MAX_DELETE_BATCH, MAX_ENRICH_BATCH, MAX_LIST_PAGE } from './constants';
+import { assertEnrichConfigured, runEnrichPipeline } from './enrichPipeline';
 import { resolveCategoryByPath, resolveTagByPath, collectTagSubtreeIds } from './treePaths';
 import { normalizeOverlapName, clusterNameOverlaps, type NameOverlapItem } from './overlapAnalysis';
 
@@ -45,7 +46,8 @@ export async function executeOrganizerTool(
   args: Record<string, unknown>,
   storeGet: () => any,
   onAction?: (action: OrganizerAction) => void,
-  storeSet?: (partial: any) => void
+  storeSet?: (partial: any) => void,
+  signal?: AbortSignal
 ): Promise<string> {
   // 标签工具 → 委托给标签工具执行器（撤销逻辑在 slice 层统一处理）
   if (TAG_TOOLS.some((t) => t.function.name === name)) {
@@ -62,9 +64,13 @@ export async function executeOrganizerTool(
   switch (name) {
     // ── 读 ──
     case 'list_bookmarks': {
-      const { offset, limit } = windowArgs(args, 20, MAX_BATCH);
+      const { offset, limit } = windowArgs(args, 20, MAX_LIST_PAGE);
       let list: Bookmark[] = (state.bookmarks || []) as Bookmark[];
-      if (!args.includeArchived) list = list.filter((b) => !b.isArchived);
+      if (args.onlyArchived === true) {
+        list = list.filter((b) => !!b.isArchived);
+      } else if (!args.includeArchived) {
+        list = list.filter((b) => !b.isArchived);
+      }
 
       const text = String(args.text || '').trim().toLowerCase();
       if (text) {
@@ -123,6 +129,14 @@ export async function executeOrganizerTool(
       if (Number.isFinite(minRating) && minRating > 0) {
         list = list.filter((b) => (b.rating ?? 0) >= minRating);
       }
+      if (args.hasTags === true) list = list.filter((b) => (b.tagIds || []).length > 0);
+      else if (args.hasTags === false) list = list.filter((b) => (b.tagIds || []).length === 0);
+      const maxTags = Number(args.maxTags);
+      if (Number.isFinite(maxTags) && maxTags >= 0) {
+        list = list.filter((b) => (b.tagIds || []).length <= maxTags);
+      }
+      if (args.hasCategory === true) list = list.filter((b) => !!b.categoryId);
+      else if (args.hasCategory === false) list = list.filter((b) => !b.categoryId);
 
       const catPathMap = buildCategoryPathByIdMap(categories);
       const tagPathMap = buildTagPathByIdMap(state.tags || []);
@@ -156,7 +170,7 @@ export async function executeOrganizerTool(
       if (categories.length === 0) return '(暂无分类)';
       const countMap = buildBookmarkCountMap((state.bookmarks || []) as Bookmark[]);
       const lines = formatCategoryTreeForAI(categories, countMap).split('\n').filter(Boolean);
-      const { offset, limit } = windowArgs(args, 30, 100);
+      const { offset, limit } = windowArgs(args, 30, MAX_LIST_PAGE);
       const total = lines.length;
       const slice = lines.slice(offset, offset + limit);
       return `[totalNodes=${total}][窗口 ${offset + 1}-${Math.min(offset + limit, total)}]\n${slice.join('\n')}`;
@@ -318,6 +332,45 @@ export async function executeOrganizerTool(
         : `已清除 ${bookmarks.length} 个书签的评分`;
       emit('set_ratings', { count: bookmarks.length, rating }, result, { items });
       return result;
+    }
+
+    case 'enrich_bookmarks': {
+      const bookmarks = resolveBookmarks(args, state);
+      if (bookmarks.length === 0) return '未找到对应书签，请先用 list_bookmarks 确认';
+      if (bookmarks.length > MAX_ENRICH_BATCH) return `一次最多触发 ${MAX_ENRICH_BATCH} 个书签的 AI 更新，当前 ${bookmarks.length} 个，请分批调用`;
+
+      const items = bookmarks.map((b) => ({
+        id: b.id,
+        oldTagIds: [...(b.tagIds || [])],
+        oldCategoryId: b.categoryId ?? null,
+        oldAiGenerated: b.aiGenerated,
+      }));
+
+      assertEnrichConfigured(state.settings);
+      // 四段流水线：可达预筛 → 拉取（同域串行）→ AI（按端点声明并发+错峰）→ 串行写回
+      const { succeeded, failed, skippedCount } = await runEnrichPipeline(bookmarks, state.settings, { signal });
+
+      // enrich 直接写 storage 且可能新建标签：刷新 tags 后再格式化，新标签路径才能显示
+      storeSet?.({ tags: await tagStorage.getAll() });
+      await state.loadBookmarks({ silent: true });
+
+      const catPathMap = buildCategoryPathByIdMap(state.categories || []);
+      const tagPathMap = buildTagPathByIdMap(await tagStorage.getAll());
+      const lines = succeeded.map(({ bookmark, updates }) => {
+        const tags = (updates.tagIds || []).map((id) => tagPathMap.get(id)).filter(Boolean).join(', ');
+        const cat = updates.categoryId ? catPathMap.get(updates.categoryId) : undefined;
+        const desc = typeof updates.aiGenerated?.summary === 'string' && updates.aiGenerated.summary
+          ? `；摘要：${updates.aiGenerated.summary.slice(0, 60)}`
+          : '';
+        return `✓ [${bookmark.id}] ${bookmark.title || bookmark.url}：分类 → ${cat || '未分类'}；标签 → ${tags || '无'}${desc}`;
+      });
+      lines.push(...failed.map(({ bookmark, reason }) => `✗ [${bookmark.id}] ${bookmark.title || bookmark.url}：${reason}`));
+      if (skippedCount > 0) lines.push(`（用户已停止，剩余 ${skippedCount} 本未处理）`);
+      const summary = `AI 更新完成（成功 ${succeeded.length}/${bookmarks.length}）`;
+      // 撤销只回滚成功修改过的书签；失败书签未被改动
+      const undoItems = items.filter((it) => succeeded.some(({ id }) => id === it.id));
+      emit('enrich_bookmarks', { count: bookmarks.length, succeeded: succeeded.length }, `${summary}：\n${lines.join('\n')}`, { items: undoItems });
+      return `${summary}：\n${lines.join('\n')}`;
     }
 
     case 'create_category': {

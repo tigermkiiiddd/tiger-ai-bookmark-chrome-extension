@@ -5,7 +5,7 @@ import { extractPageContentForAI } from '../services/pageContentExtractionServic
 import { screenshotService } from '../services/screenshotService.js';
 import { tagService } from '../services/tagService.js';
 import { categoryStorage } from '../core/storage/categories.js';
-import type { AIAnalysisResult, Bookmark, PageAnalysis } from '../types/index.js';
+import type { AIAnalysisResult, Bookmark, PageAnalysis, Settings } from '../types/index.js';
 import { applyAICategoryFromAnalysis } from './applyAICategoryFromAnalysis.js';
 import { buildCategoryArchiveContext } from './buildCategoryArchiveContext.js';
 import {
@@ -109,6 +109,22 @@ export interface EnrichBookmarkOptions {
     screenshotDataUrl?: string;
     finalUrl?: string;
   };
+  /**
+   * 已由调用方加载并完成可达性校验的书签快照：传入后跳过
+   * assertBookmarkReachableBeforeArchiveById（批量流水线的预筛段已做过）。
+   * 传入即视为已校验，调用方对其真实性负责。
+   */
+  targetBookmark?: Bookmark;
+  /** 共享的设置快照，缺省时内部读取（批量场景由调用方读一次传入） */
+  settings?: Settings;
+}
+
+/** 分析阶段产物：写回段的完整输入（任务信封里 ③ 的形状） */
+export interface EnrichAnalysisResult {
+  analysis: AIAnalysisResult;
+  pageLoadResult: { pageAnalysis?: PageAnalysis; finalUrl?: string; screenshotDataUrl?: string };
+  /** 分析所用的书签快照，写回段据此做 URL rewrite 与状态判定 */
+  bookmarkForAnalysis: Bookmark;
 }
 
 function buildAIContentFromPageAnalysis(bookmark: Bookmark, pageAnalysis?: PageAnalysis): string {
@@ -131,19 +147,15 @@ function buildAIContentFromPageAnalysis(bookmark: Bookmark, pageAnalysis?: PageA
 }
 
 /**
- * 对已有书签执行 AI 分析并写回（与 store.aiArchiveBookmark 内核一致）
+ * 分析阶段：页面加载/正文提取与上下文准备并行，正文到位后调 AI。
+ * 不做可达性校验、不写存储——由调用方（enrichBookmarkWithAI 或批量流水线）编排。
  */
-export async function enrichBookmarkWithAI(
-  bookmarkId: string,
+export async function analyzeBookmarkWithAI(
+  bookmark: Bookmark,
   options: EnrichBookmarkOptions = {}
-): Promise<Partial<Bookmark>> {
-  const { setAiArchived = false, cachedContext, loadPageForAI } = options;
-
-  const settings = await settingsStorage.getSettings();
-  const bookmarkForAnalysis = await assertBookmarkReachableBeforeArchiveById(
-    bookmarkId,
-    settings
-  );
+): Promise<EnrichAnalysisResult> {
+  const { cachedContext, loadPageForAI, settings: settingsSnapshot } = options;
+  const settings = settingsSnapshot ?? (await settingsStorage.getSettings());
 
   if (!isAIConfigured(settings)) {
     throw new Error('请在设置中配置 AI API 密钥');
@@ -152,16 +164,16 @@ export async function enrichBookmarkWithAI(
   const captureScreenshot =
     !!options.preFetchedData?.screenshotDataUrl
       ? false
-      : (bookmarkNeedsPageScreenshot(bookmarkForAnalysis) &&
-        !isWithinScreenshotCooldown(bookmarkForAnalysis));
+      : (bookmarkNeedsPageScreenshot(bookmark) &&
+        !isWithinScreenshotCooldown(bookmark));
 
-  const pageLoadTask = options.preFetchedData
-    ? Promise.resolve(options.preFetchedData)
-    : loadPageForAI
-      ? loadPageForAI(bookmarkForAnalysis, { captureScreenshot })
-      : extractPageContentForAI(bookmarkForAnalysis.url, { captureScreenshot });
+  const pageLoadTask: Promise<{ pageAnalysis?: PageAnalysis; finalUrl?: string; screenshotDataUrl?: string }> =
+    options.preFetchedData
+      ? Promise.resolve(options.preFetchedData)
+      : loadPageForAI
+        ? loadPageForAI(bookmark, { captureScreenshot })
+        : extractPageContentForAI(bookmark.url, { captureScreenshot });
 
-  // 页面加载/正文提取与上下文准备并行；AI 等正文到位后再开始。
   const [pageLoadResult, analysis] = await Promise.all([
     pageLoadTask,
     (async () => {
@@ -179,12 +191,12 @@ export async function enrichBookmarkWithAI(
       }
 
       const pageLoadResult = await pageLoadTask;
-      const content = buildAIContentFromPageAnalysis(bookmarkForAnalysis, pageLoadResult.pageAnalysis);
+      const content = buildAIContentFromPageAnalysis(bookmark, pageLoadResult.pageAnalysis);
       const tagCounts = await tagService.getTagCounts();
       return await aiBridge.analyzeContent(
         settings,
         content,
-        bookmarkForAnalysis.url,
+        bookmark.url,
         undefined,
         categoryContext,
         existingTags,
@@ -193,6 +205,17 @@ export async function enrichBookmarkWithAI(
     })(),
   ]);
 
+  return { analysis, pageLoadResult, bookmarkForAnalysis: bookmark };
+}
+
+/**
+ * 写回阶段：分类应用、标签建立、URL rewrite 与书签更新。
+ * 批量流水线中以单 worker 串行调用本函数，避免 ensureTagIds 并发建重名标签。
+ */
+export async function writeBackEnrichResult(
+  { analysis, pageLoadResult, bookmarkForAnalysis }: EnrichAnalysisResult,
+  options: { setAiArchived?: boolean } = {}
+): Promise<Partial<Bookmark>> {
   const categoryId = await applyAICategoryFromAnalysis(analysis);
 
   const tagIds = await tagService.ensureTagIds(analysis.tags || []);
@@ -217,7 +240,7 @@ export async function enrichBookmarkWithAI(
     ...(bookmarkAfterPageLoad.status === 'dead' ? { status: 'active' as const } : {}),
   };
 
-  if (setAiArchived) {
+  if (options.setAiArchived) {
     Object.assign(updates, markBookmarkArchivedPatch());
   }
 
@@ -227,6 +250,26 @@ export async function enrichBookmarkWithAI(
     updates.imagePreviewKind = 'page_capture';
   }
 
-  await bookmarkStorage.updateBookmark(bookmarkId, updates);
+  await bookmarkStorage.updateBookmark(bookmarkForAnalysis.id, updates);
   return updates;
+}
+
+/**
+ * 对已有书签执行 AI 分析并写回（与 store.aiArchiveBookmark 内核一致）。
+ * 单本入口 = 预筛（加载+可达性校验）→ 分析 → 写回；批量流水线拆段调用前两个导出函数。
+ */
+export async function enrichBookmarkWithAI(
+  bookmarkId: string,
+  options: EnrichBookmarkOptions = {}
+): Promise<Partial<Bookmark>> {
+  const { setAiArchived = false, targetBookmark, settings: settingsSnapshot } = options;
+
+  const settings = settingsSnapshot ?? (await settingsStorage.getSettings());
+  const bookmarkForAnalysis = targetBookmark ?? await assertBookmarkReachableBeforeArchiveById(
+    bookmarkId,
+    settings
+  );
+
+  const result = await analyzeBookmarkWithAI(bookmarkForAnalysis, { ...options, settings });
+  return writeBackEnrichResult(result, { setAiArchived });
 }

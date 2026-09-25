@@ -302,6 +302,21 @@ export function createOrganizerSlice(
             );
             break;
           }
+          case 'enrich_bookmarks': {
+            await state.updateBookmarksBatch(
+              (d.items || []).map((it: any) => {
+                const patch: Partial<Bookmark> = {
+                  tagIds: it.oldTagIds || [],
+                  categoryId: it.oldCategoryId ?? null,
+                };
+                // 旧值无 AI 结果时省略键，避免 undefined 覆盖成 undefined 写入存储
+                if (it.oldAiGenerated !== undefined) patch.aiGenerated = it.oldAiGenerated;
+                return { id: it.id, patch };
+              })
+            );
+            set({ tags: await tagStorage.getAll() });
+            break;
+          }
           case 'delete_bookmarks': {
             const bookmarks: Bookmark[] = d.bookmarks || [];
             for (const b of bookmarks) {
