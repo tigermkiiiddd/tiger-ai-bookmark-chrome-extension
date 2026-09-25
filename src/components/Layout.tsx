@@ -205,7 +205,7 @@ const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
         />
 
         {/* Page Content */}
-        <main ref={mainRef} className="flex-1 overflow-y-auto">
+        <main ref={mainRef} className="relative flex-1 overflow-y-auto">
           {children}
         </main>
       </div>
