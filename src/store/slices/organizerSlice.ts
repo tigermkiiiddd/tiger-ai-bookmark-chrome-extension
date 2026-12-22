@@ -309,13 +309,19 @@ export function createOrganizerSlice(
                 const patch: Partial<Bookmark> = {
                   tagIds: it.oldTagIds || [],
                   categoryId: it.oldCategoryId ?? null,
+                  isArchived: !!it.wasArchived,
+                  archivedAt: it.oldArchivedAt ?? undefined,
                 };
                 // 旧值无 AI 结果时省略键，避免 undefined 覆盖成 undefined 写入存储
                 if (it.oldAiGenerated !== undefined) patch.aiGenerated = it.oldAiGenerated;
                 return { id: it.id, patch };
               })
             );
-            set({ tags: await tagStorage.getAll() });
+            set({
+              tags: await tagStorage.getAll(),
+              categories: await categoryStorage.getAll(),
+              categoryStats: await bookmarkStorage.getCategoryStats(),
+            });
             break;
           }
           case 'delete_bookmarks': {

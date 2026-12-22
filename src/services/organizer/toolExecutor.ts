@@ -344,18 +344,47 @@ export async function executeOrganizerTool(
         oldTagIds: [...(b.tagIds || [])],
         oldCategoryId: b.categoryId ?? null,
         oldAiGenerated: b.aiGenerated,
+        wasArchived: !!b.isArchived,
+        oldArchivedAt: b.archivedAt ?? null,
       }));
 
       assertEnrichConfigured(state.settings);
-      // 四段流水线：可达预筛 → 拉取（同域串行）→ AI（按端点声明并发+错峰）→ 串行写回
-      const { succeeded, failed, skippedCount } = await runEnrichPipeline(bookmarks, state.settings, { signal });
+      const batchIdSet = new Set(bookmarks.map((b) => b.id));
+      const syncEnrichingIds = (activeIds: string[]) => {
+        const current = storeGet().enrichingBookmarkIds;
+        const others = Array.isArray(current)
+          ? current.filter((id: string) => !batchIdSet.has(id))
+          : [];
+        storeSet?.({ enrichingBookmarkIds: [...others, ...activeIds] });
+      };
 
-      // enrich 直接写 storage 且可能新建标签：刷新 tags 后再格式化，新标签路径才能显示
-      storeSet?.({ tags: await tagStorage.getAll() });
+      // 四段流水线：可达预筛 → 拉取（同域串行）→ AI（按端点声明并发+错峰）→ 串行写回
+      let pipelineResult;
+      try {
+        pipelineResult = await runEnrichPipeline(bookmarks, state.settings, {
+          signal,
+          onActiveIdsChange: syncEnrichingIds,
+        });
+      } finally {
+        syncEnrichingIds([]);
+      }
+      const { succeeded, failed, skippedCount } = pipelineResult;
+
+      // enrich 直接写 storage 且可能新建标签与分类：刷新 tags/categories/stats 后再格式化
+      const [freshCategories, freshTags, freshStats] = await Promise.all([
+        categoryStorage.getAll(),
+        tagStorage.getAll(),
+        bookmarkStorage.getCategoryStats(),
+      ]);
+      storeSet?.({
+        categories: freshCategories,
+        tags: freshTags,
+        categoryStats: freshStats,
+      });
       await state.loadBookmarks({ silent: true });
 
-      const catPathMap = buildCategoryPathByIdMap(state.categories || []);
-      const tagPathMap = buildTagPathByIdMap(await tagStorage.getAll());
+      const catPathMap = buildCategoryPathByIdMap(freshCategories);
+      const tagPathMap = buildTagPathByIdMap(freshTags);
       const lines = succeeded.map(({ bookmark, updates }) => {
         const tags = (updates.tagIds || []).map((id) => tagPathMap.get(id)).filter(Boolean).join(', ');
         const cat = updates.categoryId ? catPathMap.get(updates.categoryId) : undefined;

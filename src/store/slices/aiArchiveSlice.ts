@@ -26,6 +26,7 @@ const MAX_CONCURRENT_ARCHIVE = 4;
 const CONCURRENT_STAGGER_MS = 500;
 
 export const aiArchiveInitialState = {
+  enrichingBookmarkIds: [] as string[],
   aiArchiveProgress: {
     isActive: false,
     isPaused: false,
@@ -534,6 +535,12 @@ export function createAIArchiveSlice(
         throw new Error(`书签不存在: ${id}`);
       }
 
+      set((s: any) => ({
+        enrichingBookmarkIds: s.enrichingBookmarkIds?.includes(id)
+          ? s.enrichingBookmarkIds
+          : [...(s.enrichingBookmarkIds || []), id],
+      }));
+
       try {
         const updates = await enrichBookmarkWithAI(id, {
           setAiArchived: true,
@@ -568,6 +575,10 @@ export function createAIArchiveSlice(
       } catch (error) {
         console.error('AI归档书签失败:', error);
         throw error;
+      } finally {
+        set((s: any) => ({
+          enrichingBookmarkIds: (s.enrichingBookmarkIds || []).filter((x: string) => x !== id),
+        }));
       }
     },
 

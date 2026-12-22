@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { MoreVertical, ExternalLink, Trash2, Edit, Tag, Calendar, Globe, Bot, Camera, Archive, ArchiveRestore } from 'lucide-react';
+import { MoreVertical, ExternalLink, Trash2, Edit, Tag, Calendar, Globe, Bot, Camera, Archive, ArchiveRestore, Loader2 } from 'lucide-react';
 import { Bookmark, DomainGroup } from '../types/index';
 import { useBookmarkStore } from '../store/index';
 import { formatDate, getTagColor, extractDomain } from '../utils/index';
@@ -38,6 +38,8 @@ const BookmarkListItemBase: React.FC<BookmarkListItemProps> = ({ bookmark, isSel
   const openEditModal = useBookmarkStore(s => s.openEditModal);
   const aiArchiveBookmark = useBookmarkStore(s => s.aiArchiveBookmark);
   const refreshBookmarkThumbnail = useBookmarkStore(s => s.refreshBookmarkThumbnail);
+  const isEnriching = useBookmarkStore(s => s.enrichingBookmarkIds?.includes(bookmark.id) ?? false);
+  const isWorkingAi = isAiArchiving || isEnriching;
 
   const domain = extractDomain(bookmark.url);
   const faviconUrl = bookmark.imagePreviewUrl || `https://www.google.com/s2/favicons?sz=32&domain=${domain}`;
@@ -119,6 +121,17 @@ const BookmarkListItemBase: React.FC<BookmarkListItemProps> = ({ bookmark, isSel
 
   const getStatusBadges = () => {
     const badges: React.ReactNode[] = [];
+    if (isWorkingAi) {
+      badges.push(
+        <span
+          key="enriching"
+          className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium bg-purple-100 text-purple-800 dark:bg-purple-900/50 dark:text-purple-200 rounded-full"
+        >
+          <Loader2 className="w-3 h-3 animate-spin" />
+          AI 处理中
+        </span>
+      );
+    }
     if (isBookmarkArchived(bookmark)) {
       badges.push(
         <span
@@ -147,10 +160,12 @@ const BookmarkListItemBase: React.FC<BookmarkListItemProps> = ({ bookmark, isSel
       data-bookmark-item
       onContextMenu={handleContextMenu}
       className={`group flex items-center gap-4 p-4 bg-white dark:bg-gray-800 rounded-lg border transition-all duration-200 ${
-        isSelected 
-          ? 'border-primary shadow-md ring-2 ring-primary/20' 
-          : 'border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600'
-      } ${isLoading ? 'opacity-50 pointer-events-none' : ''}`}
+        isWorkingAi
+          ? 'border-purple-400 dark:border-purple-500 ring-2 ring-purple-400/30'
+          : isSelected 
+            ? 'border-primary shadow-md ring-2 ring-primary/20' 
+            : 'border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600'
+      } ${isLoading ? 'opacity-50 pointer-events-none' : isWorkingAi ? 'pointer-events-none' : ''}`}
     >
       {/* Selection Checkbox */}
       <input

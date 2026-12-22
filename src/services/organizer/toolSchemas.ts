@@ -158,7 +158,7 @@ const ORGANIZER_TOOLS = [
     type: 'function' as const,
     function: {
       name: 'enrich_bookmarks',
-      description: `触发 AI 更新管线重新分析书签（最多 ${MAX_ENRICH_BATCH} 个/次）：抓取网页正文 → AI 分析 → 写回标签/分类/描述。阻塞等待完成后返回每本书签的更新结果或失败原因。会覆盖该书签现有的标签与分类，耗时较长（每本约几十秒），仅对需要 AI 重新整理的书签使用。`,
+      description: `等效于 UI 的「AI 自动归档」管线（最多 ${MAX_ENRICH_BATCH} 个/次）：可达性检查 → 打开网页抓取正文与按需截图 → AI 分析 → 写回标签/分类/摘要并标记已归档。阻塞等待完成后返回每本书签的更新结果或失败原因。会覆盖该书签现有的标签与分类，耗时较长（每本约几十秒），仅对需要 AI 重新分析归档的书签使用。`,
       parameters: {
         type: 'object',
         properties: {
@@ -252,7 +252,7 @@ const TOOL_SUMMARY_OVERRIDES: Record<string, string> = {
   move_bookmarks_to_category: '批量移动书签到已存在的分类（categoryPath 必须已存在，否则先用 create_category）',
   add_tags_to_bookmarks: '批量给书签加标签（tagPaths 支持 "a/b/c"，不存在的会自动创建）',
   set_bookmark_ratings: '批量设置书签评分（rating 0-5，支持 0.5 半星；0=清除评分）',
-  enrich_bookmarks: '触发 AI 更新管线重新分析书签（抓正文→AI→写回标签/分类/描述；阻塞等待结果；会覆盖现有标签与分类；慢，≤40 个/次）',
+  enrich_bookmarks: '等效「AI 自动归档」分析书签（抓正文→AI→写回标签/分类/摘要并标记已归档；阻塞等待结果；会覆盖现有标签与分类；慢，≤40 个/次）',
   merge_categories: '把一个分类合并进另一个（源分类不能有子分类；不支持自动撤销）',
   delete_bookmarks: '删除书签（最多 20 个/次；仅当用户明确要求删除时才用）',
   get_tag_details: '批量获取标签详情（参数用标签完整路径列表）',

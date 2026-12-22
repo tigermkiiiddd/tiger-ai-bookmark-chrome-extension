@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
-import { MoreVertical, ExternalLink, Edit, Trash2, Bot, Camera, Archive, ArchiveRestore } from 'lucide-react';
+import { MoreVertical, ExternalLink, Edit, Trash2, Bot, Camera, Archive, ArchiveRestore, Loader2 } from 'lucide-react';
 import { Bookmark } from '../types';
 import { useBookmarkStore } from '../store';
 import { openBookmarkUrl } from '../utils/openBookmark';
@@ -48,6 +48,8 @@ const BookmarkCardBase: React.FC<BookmarkCardProps> = ({ bookmark, isSelected, t
   const aiArchiveBookmark = useBookmarkStore(s => s.aiArchiveBookmark);
   const openEditModal = useBookmarkStore(s => s.openEditModal);
   const refreshBookmarkThumbnail = useBookmarkStore(s => s.refreshBookmarkThumbnail);
+  const isEnriching = useBookmarkStore(s => s.enrichingBookmarkIds?.includes(bookmark.id) ?? false);
+  const isBusy = isLoading || isEnriching;
 
   const handleAction = useCallback(async (action: string) => {
     setShowMenu(false);
@@ -94,10 +96,13 @@ const BookmarkCardBase: React.FC<BookmarkCardProps> = ({ bookmark, isSelected, t
       bookmark={bookmark}
       tagNames={tagNames}
       categoryPath={categoryPath}
-      className={`bookmark-card ${showMenu ? 'relative z-50' : ''} ${isLoading ? 'opacity-50 pointer-events-none' : ''}`}
-      borderClassName={isSelected
-        ? 'border-primary shadow-lg ring-2 ring-primary/20'
-        : `border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600 ${getStatusColor()}`
+      className={`bookmark-card ${showMenu ? 'relative z-50' : ''} ${isLoading ? 'opacity-50 pointer-events-none' : isEnriching ? 'pointer-events-none' : ''}`}
+      borderClassName={
+        isEnriching
+          ? 'border-purple-400 dark:border-purple-500 ring-2 ring-purple-400/40 shadow-md'
+          : isSelected
+            ? 'border-primary shadow-lg ring-2 ring-primary/20'
+            : `border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600 ${getStatusColor()}`
       }
       data-bookmark-item
       onContextMenu={handleContextMenu}
@@ -158,9 +163,21 @@ const BookmarkCardBase: React.FC<BookmarkCardProps> = ({ bookmark, isSelected, t
         </div>
       }
       imageOverlay={
-        <div className="absolute bottom-0 left-0 right-0 z-10 flex items-end justify-center bg-gradient-to-t from-black/70 via-black/30 to-transparent dark:from-black/80 dark:via-black/40 dark:to-transparent pt-8 pb-4 px-4" onClick={(e) => e.stopPropagation()}>
-          <StarRating value={bookmark.rating || 0} onChange={handleRatingChange} size={18} />
-        </div>
+        isBusy && isEnriching ? (
+          <div
+            className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-1.5 bg-black/45 backdrop-blur-[1px] rounded-t-lg"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Loader2 className="w-7 h-7 text-white animate-spin" />
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-purple-600/90 text-white">
+              AI 处理中
+            </span>
+          </div>
+        ) : (
+          <div className="absolute bottom-0 left-0 right-0 z-10 flex items-end justify-center bg-gradient-to-t from-black/70 via-black/30 to-transparent dark:from-black/80 dark:via-black/40 dark:to-transparent pt-8 pb-4 px-4" onClick={(e) => e.stopPropagation()}>
+            <StarRating value={bookmark.rating || 0} onChange={handleRatingChange} size={18} />
+          </div>
+        )
       }
     />
   );

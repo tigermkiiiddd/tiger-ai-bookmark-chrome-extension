@@ -39,6 +39,7 @@ const PAGE_LOAD_TIMEOUT_MS = 15000;
 const AI_ENRICH_QUEUE_KEY = 'aiEnrichQueue';
 const AI_ENRICH_ALARM_NAME = 'ai-enrich-queue-drain';
 const AI_ENRICH_RETRY_DELAY_MINUTES = 1;
+const AI_ENRICH_MAX_ATTEMPTS = 5;
 
 let offscreenReady = false;
 let aiEnrichDrainPromise: Promise<void> | null = null;
@@ -714,9 +715,28 @@ async function drainAiEnrichQueue(): Promise<void> {
       return;
     }
 
+    const existing = await bookmarkStorage.getBookmarkById(nextItem.bookmarkId);
+    if (!existing) {
+      console.warn('[AIEnrichQueue] 书签已不存在，移除队列任务:', nextItem.bookmarkId);
+      await setAiEnrichQueue(queue.slice(1));
+      continue;
+    }
+
     try {
       await enrichBookmarkWithAI(nextItem.bookmarkId, {
         setAiArchived: true,
+        // 后台自身不能通过 chrome.runtime.sendMessage 给自己发消息，直接调用提取函数
+        loadPageForAI: async (bookmark, { captureScreenshot }) => {
+          const res = await handleExtractPageContentForAI(bookmark.url, { captureScreenshot });
+          if (!res.success) {
+            throw new Error(res.error || '页面内容提取失败');
+          }
+          return {
+            pageAnalysis: res.data,
+            finalUrl: res.finalUrl,
+            screenshotDataUrl: res.screenshotDataUrl,
+          };
+        },
         ...(nextItem.pageAnalysis
           ? { preFetchedData: { pageAnalysis: nextItem.pageAnalysis } }
           : {}),
@@ -724,11 +744,19 @@ async function drainAiEnrichQueue(): Promise<void> {
 
       await setAiEnrichQueue(queue.slice(1));
     } catch (error) {
+      const nextAttempts = nextItem.attemptCount + 1;
+      const reason = error instanceof Error ? error.message : String(error);
+      if (nextAttempts >= AI_ENRICH_MAX_ATTEMPTS) {
+        console.error(`[AIEnrichQueue] 后台 AI 富化达到最大重试次数(${AI_ENRICH_MAX_ATTEMPTS})，放弃任务:`, nextItem.bookmarkId, reason);
+        await setAiEnrichQueue(queue.slice(1));
+        continue;
+      }
+
       const updatedQueue = [...queue];
       updatedQueue[0] = {
         ...nextItem,
-        attemptCount: nextItem.attemptCount + 1,
-        lastError: error instanceof Error ? error.message : String(error),
+        attemptCount: nextAttempts,
+        lastError: reason,
       };
       await setAiEnrichQueue(updatedQueue);
       console.error('[AIEnrichQueue] 后台 AI 富化失败:', nextItem.bookmarkId, error);

@@ -779,6 +779,12 @@
   "organizeToolCall": {
     "message": "Tool call"
   },
+  "organizeToolArgs": {
+    "message": "Args"
+  },
+  "organizeToolResult": {
+    "message": "Tool result"
+  },
   "organizeThinking": {
     "message": "Thinking..."
   },

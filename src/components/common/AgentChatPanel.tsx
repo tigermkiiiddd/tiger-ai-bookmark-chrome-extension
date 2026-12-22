@@ -1,16 +1,83 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Send, Loader2, Bot, User, Wrench, Trash2, Sparkles, Check, X, CheckCheck, Undo2, AlertTriangle, ShieldCheck, History, Plus, Square } from 'lucide-react';
+import { Send, Loader2, Bot, User, Wrench, Trash2, Sparkles, Check, X, CheckCheck, Undo2, AlertTriangle, ShieldCheck, History, Plus, Square, ChevronRight } from 'lucide-react';
 import { useBookmarkStore } from '../../store';
 import type { OrganizerAction, OrganizerSession } from '../../types/organizer';
-import { MarkdownContent } from './MarkdownContent';
+import { MarkdownContent, LinkifiedText } from './MarkdownContent';
 import { t } from '../../i18n';
 
-const ToolCallCard: React.FC<{ name: string }> = ({ name }) => (
-  <div className="flex items-center gap-2 px-3 py-2 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-700 dark:text-amber-400">
-    <Wrench className="w-3.5 h-3.5" />
-    <span>{t('organizeToolCall')}: <span className="font-medium">{name}</span></span>
-  </div>
-);
+function formatToolArgs(raw?: string): { formatted: string; hasArgs: boolean } {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return { formatted: '', hasArgs: false };
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length === 0) {
+      return { formatted: '', hasArgs: false };
+    }
+    return { formatted: JSON.stringify(parsed, null, 2), hasArgs: true };
+  } catch {
+    return { formatted: trimmed, hasArgs: true };
+  }
+}
+
+const ToolCallCard: React.FC<{ name: string; args?: string }> = ({ name, args }) => {
+  const { formatted, hasArgs } = formatToolArgs(args);
+
+  if (!hasArgs) {
+    return (
+      <div className="flex items-center gap-2 px-3 py-2 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-700 dark:text-amber-400">
+        <Wrench className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate">{t('organizeToolCall')}: <span className="font-medium">{name}</span></span>
+      </div>
+    );
+  }
+
+  return (
+    <details className="group bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-700 dark:text-amber-400 overflow-hidden">
+      <summary className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden hover:bg-amber-100/50 dark:hover:bg-amber-900/30 transition-colors">
+        <span className="flex items-center gap-2 min-w-0">
+          <Wrench className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">{t('organizeToolCall')}: <span className="font-medium">{name}</span></span>
+        </span>
+        <span className="flex items-center gap-1 shrink-0 text-[11px] text-amber-600/80 dark:text-amber-400/80">
+          <span>{t('organizeToolArgs')}</span>
+          <ChevronRight className="w-3.5 h-3.5 transition-transform group-open:rotate-90" />
+        </span>
+      </summary>
+      <pre className="px-3 py-2 border-t border-amber-200/70 dark:border-amber-800/50 bg-amber-50/50 dark:bg-amber-950/30 text-[11px] font-mono whitespace-pre-wrap break-all max-h-48 overflow-y-auto text-amber-900 dark:text-amber-200">
+        {formatted}
+      </pre>
+    </details>
+  );
+};
+
+function getResultPreview(text: string): string {
+  const firstLine = text.split(/\r?\n/).find(line => line.trim().length > 0)?.trim() ?? '';
+  if (!firstLine) return '';
+  return firstLine.length > 48 ? `${firstLine.slice(0, 48)}…` : firstLine;
+}
+
+const ToolResultCard: React.FC<{ name?: string; result: string }> = ({ name, result }) => {
+  const preview = getResultPreview(result);
+
+  return (
+    <details className="group bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-xl text-xs text-amber-800 dark:text-amber-300 overflow-hidden">
+      <summary className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden hover:bg-amber-100/50 dark:hover:bg-amber-900/30 transition-colors">
+        <span className="flex items-center gap-1.5 min-w-0">
+          <span className="font-medium shrink-0">{name ? `${t('organizeToolResult')}: ${name}` : t('organizeToolResult')}</span>
+          {preview && (
+            <span className="truncate text-[11px] text-amber-600/80 dark:text-amber-400/80">
+              {preview}
+            </span>
+          )}
+        </span>
+        <ChevronRight className="w-3.5 h-3.5 shrink-0 text-amber-600/80 dark:text-amber-400/80 transition-transform group-open:rotate-90" />
+      </summary>
+      <div className="px-3 py-2 border-t border-amber-200/70 dark:border-amber-800/50 bg-amber-50/40 dark:bg-amber-950/20 text-xs font-mono whitespace-pre-wrap break-words max-h-60 overflow-y-auto">
+        <LinkifiedText text={result} />
+      </div>
+    </details>
+  );
+};
 
 const getActionDescription = (action: OrganizerAction): string => {
   const p = action.params;
@@ -395,11 +462,11 @@ export const AgentChatPanel: React.FC = () => {
             </div>
 
             {/* 消息内容 */}
-            <div className={`max-w-[85%] space-y-2 ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+            <div className={`max-w-[85%] min-w-0 space-y-2 ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
               {msg.toolCalls && msg.toolCalls.length > 0 && (
                 <div className="space-y-1.5">
                   {msg.toolCalls.map((tc) => (
-                    <ToolCallCard key={tc.id} name={tc.function.name} />
+                    <ToolCallCard key={tc.id} name={tc.function.name} args={tc.function.arguments} />
                   ))}
                 </div>
               )}
@@ -428,12 +495,20 @@ export const AgentChatPanel: React.FC = () => {
                 )
               )}
 
-              {msg.content && (
-                <div className={`px-3.5 py-2.5 rounded-2xl text-sm ${msg.role === 'assistant' ? '' : 'whitespace-pre-wrap'} ${
+              {msg.role === 'tool' ? (
+                msg.toolResults && msg.toolResults.length > 0 ? (
+                  <div className="space-y-1.5">
+                    {msg.toolResults.map((r) => (
+                      <ToolResultCard key={r.toolCallId} name={r.name} result={r.result} />
+                    ))}
+                  </div>
+                ) : msg.content ? (
+                  <ToolResultCard result={msg.content} />
+                ) : null
+              ) : msg.content ? (
+                <div className={`px-3.5 py-2.5 rounded-2xl text-sm ${msg.role === 'assistant' ? '' : 'whitespace-pre-wrap break-words'} ${
                   msg.role === 'user'
                     ? 'bg-blue-600 text-white rounded-br-md'
-                    : msg.role === 'tool'
-                    ? 'bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 rounded-bl-md'
                     : 'bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-200 rounded-bl-md shadow-sm'
                 }`}>
                   {msg.role === 'assistant' ? (
@@ -443,9 +518,11 @@ export const AgentChatPanel: React.FC = () => {
                         <span className="inline-block w-2 h-4 ml-0.5 align-middle bg-purple-400 animate-pulse rounded-sm" />
                       )}
                     </>
-                  ) : msg.content}
+                  ) : (
+                    <LinkifiedText text={msg.content} />
+                  )}
                 </div>
-              )}
+              ) : null}
             </div>
           </div>
         ))}

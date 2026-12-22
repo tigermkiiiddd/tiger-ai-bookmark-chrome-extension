@@ -401,6 +401,12 @@ body {
   color: var(--primary-color);
   text-decoration: underline;
   text-underline-offset: 2px;
+  cursor: pointer;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.md-body a:hover {
+  color: var(--primary-hover-color);
 }
 
 .md-body hr {

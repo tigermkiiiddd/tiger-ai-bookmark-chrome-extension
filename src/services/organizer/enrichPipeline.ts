@@ -64,6 +64,8 @@ export interface EnrichPipelineOptions {
   signal?: AbortSignal;
   /** 每本到达终态（成功/失败）时回调，done 含失败 */
   onProgress?: (done: number, total: number) => void;
+  /** 当前正在流水线中处理的书签 ID 列表变化回调（供卡片 UI 展示转圈状态） */
+  onActiveIdsChange?: (activeIds: string[]) => void;
 }
 
 export interface EnrichPipelineResult {
@@ -93,13 +95,18 @@ function safeHost(url: string): string {
 }
 
 /** 限流退避后的单次重试包装：首次失败若是限流类错误，等待后重试一次 */
-async function withRateLimitRetry<T>(fn: () => Promise<T>): Promise<T> {
+async function withRateLimitRetry<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   try {
     return await fn();
   } catch (err) {
-    if (isAbortError(err) || !isRateLimitError(err)) throw err;
+    if (signal?.aborted || isAbortError(err) || !isRateLimitError(err)) throw err;
     console.warn('[EnrichPipeline] 触发限流，退避后重试一次:', err);
     await sleep(RATE_LIMIT_BACKOFF_MS);
+    if (signal?.aborted) {
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     return fn();
   }
 }
@@ -119,34 +126,35 @@ async function runStage(
   },
   opts: { upstreamClosed: () => boolean; signal?: AbortSignal; onSettled: () => void }
 ): Promise<void> {
-  let closed = false;
-
   const worker = async (): Promise<void> => {
     for (;;) {
       if (opts.signal?.aborted) return;
       // 认领即置 inFlight：同步扫描，单线程下无竞争
       const job = jobs.find((j) => !j.inFlight && j.stage === spec.claimStage);
       if (!job) {
-        if (closed) return;
+        if (opts.upstreamClosed()) return;
         await sleep(STAGE_POLL_MS);
         continue;
       }
       job.inFlight = true;
       try {
         await spec.run(job);
-        if (job.stage !== 'failed') job.stage = spec.doneStage;
+        if (!opts.signal?.aborted && job.stage !== 'failed') {
+          job.stage = spec.doneStage;
+        }
       } catch (err) {
         job.stage = 'failed';
         job.reason = err instanceof Error ? err.message : String(err);
       } finally {
         job.inFlight = false;
-        opts.onSettled();
+        if (job.stage === 'done' || job.stage === 'failed') {
+          opts.onSettled();
+        }
       }
     }
   };
 
   await Promise.all(Array.from({ length: spec.concurrency }, () => worker()));
-  closed = true;
 }
 
 /**
@@ -167,8 +175,17 @@ export async function runEnrichPipeline(
   }));
 
   let settled = 0;
+  const startedIds = new Set<string>();
+  const notifyActiveIds = () => {
+    if (!options.onActiveIdsChange) return;
+    const active = jobs
+      .filter((j) => startedIds.has(j.id) && j.stage !== 'done' && j.stage !== 'failed')
+      .map((j) => j.id);
+    options.onActiveIdsChange(active);
+  };
   const onSettled = () => {
     settled += 1;
+    notifyActiveIds();
     options.onProgress?.(settled, jobs.length);
   };
 
@@ -187,34 +204,40 @@ export async function runEnrichPipeline(
     existingTags,
   };
 
-  // ── 段 1：可达预筛（默认 off 时近零成本；strict 死链在此短路，不占拉取与 AI 配额） ──
   let reachClosed = false;
-  await runStage(
+  let fetchClosed = false;
+  let analyzeClosed = false;
+
+  // ── 段 1：可达预筛（默认 off 时近零成本；strict 死链在此短路，不占拉取与 AI 配额） ──
+  const reachStage = runStage(
     jobs,
     {
       claimStage: 'pending',
       doneStage: 'checked',
       concurrency: REACH_CONCURRENCY,
       run: async (job) => {
+        startedIds.add(job.id);
+        notifyActiveIds();
         job.checkedBookmark = await assertBookmarkReachableBeforeArchiveById(job.id, settings);
       },
     },
-    { upstreamClosed: () => false, signal, onSettled }
-  );
-  reachClosed = true;
+    { upstreamClosed: () => true, signal, onSettled }
+  ).finally(() => {
+    reachClosed = true;
+  });
 
   // ── 段 2：页面拉取（同域串行防同一站点并发轰炸；跨域并行；截图按需） ──
   const hostChains = new Map<string, Promise<void>>();
   const waitForFetchBackpressure = async (): Promise<void> => {
     while (
       !signal?.aborted &&
+      !analyzeClosed &&
       jobs.filter((j) => j.stage === 'fetched').length >= aiConcurrency * FETCH_BACKPRESSURE_FACTOR
     ) {
       await sleep(STAGE_POLL_MS);
     }
   };
-  let fetchClosed = false;
-  await runStage(
+  const fetchStage = runStage(
     jobs,
     {
       claimStage: 'checked',
@@ -222,6 +245,7 @@ export async function runEnrichPipeline(
       concurrency: FETCH_CONCURRENCY,
       run: async (job) => {
         await waitForFetchBackpressure();
+        if (signal?.aborted) return;
         const bookmark = job.checkedBookmark!;
         const captureScreenshot =
           bookmarkNeedsPageScreenshot(bookmark) && !isWithinScreenshotCooldown(bookmark);
@@ -233,6 +257,7 @@ export async function runEnrichPipeline(
         hostChains.set(host, prev.then(() => gate));
         await prev;
         try {
+          if (signal?.aborted) return;
           job.fetched = await extractPageContentForAI(bookmark.url, { captureScreenshot });
         } finally {
           release();
@@ -240,12 +265,12 @@ export async function runEnrichPipeline(
       },
     },
     { upstreamClosed: () => reachClosed, signal, onSettled }
-  );
-  fetchClosed = true;
+  ).finally(() => {
+    fetchClosed = true;
+  });
 
   // ── 段 3：AI 分析（并发 = 端点声明；每次发射间隔+抖动错峰；限流退避重试一次） ──
-  let analyzeClosed = false;
-  await runStage(
+  const analyzeStage = runStage(
     jobs,
     {
       claimStage: 'fetched',
@@ -260,28 +285,37 @@ export async function runEnrichPipeline(
         };
         // 发射间隔 + 抖动：真实节奏 ≈ 每 interval 进 aiConcurrency 本，而非瞬时齐发
         await sleep(sendIntervalMs * (1 - INTERVAL_JITTER + 2 * INTERVAL_JITTER * Math.random()));
-        job.analysisResult = await withRateLimitRetry(() =>
-          analyzeBookmarkWithAI(bookmark, { preFetchedData, cachedContext, settings })
+        if (signal?.aborted) return;
+        job.analysisResult = await withRateLimitRetry(
+          () => analyzeBookmarkWithAI(bookmark, { preFetchedData, cachedContext, settings }),
+          signal
         );
       },
     },
     { upstreamClosed: () => fetchClosed, signal, onSettled }
-  );
-  analyzeClosed = true;
+  ).finally(() => {
+    analyzeClosed = true;
+  });
 
-  // ── 段 4：串行写回（单 worker：ensureTagIds 并发会建重名标签，集中一处消除竞争） ──
-  await runStage(
+  // ── 段 4：串行写回（单 worker：ensureTagIds 并发会建重名标签；与 AI 自动归档一致写入已归档标记） ──
+  const writeStage = runStage(
     jobs,
     {
       claimStage: 'analyzed',
       doneStage: 'done',
       concurrency: 1,
       run: async (job) => {
-        job.updates = await writeBackEnrichResult(job.analysisResult!, { setAiArchived: false });
+        job.updates = await writeBackEnrichResult(job.analysisResult!, { setAiArchived: true });
       },
     },
     { upstreamClosed: () => analyzeClosed, signal, onSettled }
   );
+
+  try {
+    await Promise.all([reachStage, fetchStage, analyzeStage, writeStage]);
+  } finally {
+    options.onActiveIdsChange?.([]);
+  }
 
   // ── 汇总：按输入顺序重排；停止后未达终态的计为 skipped ──
   const succeeded: EnrichPipelineResult['succeeded'] = [];
