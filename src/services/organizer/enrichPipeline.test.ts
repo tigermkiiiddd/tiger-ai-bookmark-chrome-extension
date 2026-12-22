@@ -48,9 +48,18 @@ vi.mock('../tagService', () => ({
   },
 }));
 
-vi.mock('../../utils/linkCheckBeforeArchive', () => ({
-  assertBookmarkReachableBeforeArchiveById: (...args: unknown[]) => mockAssertReachable(...args),
-}));
+vi.mock('../../utils/linkCheckBeforeArchive', () => {
+  class BookmarkUnreachableError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = 'BookmarkUnreachableError';
+    }
+  }
+  return {
+    BookmarkUnreachableError,
+    assertBookmarkReachableBeforeArchiveById: (...args: unknown[]) => mockAssertReachable(...args),
+  };
+});
 
 vi.mock('../pageContentExtractionService', () => ({
   extractPageContentForAI: (...args: unknown[]) => mockExtractPage(...args),
@@ -66,7 +75,7 @@ vi.mock('../../utils/bookmarkAiEnrich', () => ({
   writeBackEnrichResult: (...args: unknown[]) => mockWriteBack(...args),
 }));
 
-import { runEnrichPipeline } from './enrichPipeline';
+import { runEnrichPipeline } from '../enrichPipeline';
 import { executeOrganizerTool } from './toolExecutor';
 
 const makeBookmark = (id: string, url: string): Bookmark => ({

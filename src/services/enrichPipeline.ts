@@ -1,27 +1,26 @@
 /**
- * 批量 AI 更新流水线 — 可达预筛 → 页面拉取（同域串行）→ AI 分析（错峰+退避）→ 串行写回。
- *
- * 每本书签是一个「任务信封」：各段 worker 从共享任务数组按阶段认领，做完把产物塞回
- * 信封并推进阶段，id 用于结果按输入顺序重排与失败对账。段间靠阶段推进天然衔接：
- * 上一段结束（closed）后下一段排空余量即退出，无显式队列；并发窗口互不阻塞，
- * 拉取与 AI 交错进行（worker 等 AI 返回时另一 worker 已在开窗拉下一本）。
+ * 共享批量 AI 更新流水线 — 可达预筛 → 页面拉取（同域串行）→ AI 分析（错峰+退避）→ 串行写回。
+ * UI 手动批量归档（aiArchiveSlice）与 Agent 工具（enrich_bookmarks）共用此唯一实现。
  */
-import { resolveActiveConcurrency } from '../../core/ai';
-import { isAIConfigured } from '../../services/ai/providers';
-import { buildCategoryArchiveContext } from '../../utils/buildCategoryArchiveContext';
-import { bookmarkStorage } from '../../core/storage/bookmarks';
-import { categoryStorage } from '../../core/storage/categories';
-import { tagService } from '../tagService';
+import { resolveActiveConcurrency } from '../core/ai';
+import { isAIConfigured } from './ai/providers';
+import { buildCategoryArchiveContext } from '../utils/buildCategoryArchiveContext';
+import { bookmarkStorage } from '../core/storage/bookmarks';
+import { categoryStorage } from '../core/storage/categories';
+import { tagService } from './tagService';
 import {
   analyzeBookmarkWithAI,
   isWithinScreenshotCooldown,
   writeBackEnrichResult,
   type EnrichAnalysisResult,
-} from '../../utils/bookmarkAiEnrich';
-import { bookmarkNeedsPageScreenshot } from '../../utils/bookmarkThumbnail';
-import { assertBookmarkReachableBeforeArchiveById } from '../../utils/linkCheckBeforeArchive';
-import { extractPageContentForAI } from '../pageContentExtractionService';
-import type { Bookmark, PageAnalysis, Settings } from '../../types/index';
+} from '../utils/bookmarkAiEnrich';
+import { bookmarkNeedsPageScreenshot } from '../utils/bookmarkThumbnail';
+import {
+  assertBookmarkReachableBeforeArchiveById,
+  BookmarkUnreachableError,
+} from '../utils/linkCheckBeforeArchive';
+import { extractPageContentForAI } from './pageContentExtractionService';
+import type { Bookmark, PageAnalysis, Settings } from '../types/index';
 
 /** AI 段单个 worker 相邻请求的抖动幅度：interval × [0.8, 1.2)，避免固定节奏撞限流窗口 */
 const INTERVAL_JITTER = 0.2;
@@ -37,7 +36,7 @@ const REACH_CONCURRENCY = 2;
  * 截图偶发失败为非致命（沿用现有「截图失败继续 AI」语义），故取保守小值 */
 const FETCH_CONCURRENCY = 3;
 
-type EnrichStage = 'pending' | 'checked' | 'fetched' | 'analyzed' | 'done' | 'failed';
+type EnrichStage = 'pending' | 'checked' | 'fetched' | 'analyzed' | 'done' | 'skipped' | 'failed';
 
 interface EnrichJob {
   id: string;
@@ -62,14 +61,25 @@ interface EnrichJob {
 
 export interface EnrichPipelineOptions {
   signal?: AbortSignal;
-  /** 每本到达终态（成功/失败）时回调，done 含失败 */
+  /** 暂停等待钩子：各阶段在认领下一条任务前等待 */
+  waitIfPaused?: () => Promise<void>;
+  /** 若为 true，BookmarkUnreachableError 归入 skipped（UI 批量归档语义）；否则归入 failed（Agent 明确报原因） */
+  classifyUnreachableAsSkipped?: boolean;
+  /** 可选覆盖 AI 发射间隔（ms） */
+  sendIntervalMs?: number;
+  /** 每本到达终态（成功/跳过/失败）时回调 */
   onProgress?: (done: number, total: number) => void;
   /** 当前正在流水线中处理的书签 ID 列表变化回调（供卡片 UI 展示转圈状态） */
   onActiveIdsChange?: (activeIds: string[]) => void;
+  /** 单本进入终态时的实时回调（供 UI 批量队列更新卡片/进度/断点） */
+  onItemSuccess?: (bookmark: Bookmark, updates: Partial<Bookmark>) => Promise<void> | void;
+  onItemSkipped?: (bookmark: Bookmark, reason: string) => Promise<void> | void;
+  onItemError?: (bookmark: Bookmark, reason: string) => Promise<void> | void;
 }
 
 export interface EnrichPipelineResult {
   succeeded: { id: string; bookmark: Bookmark; updates: Partial<Bookmark> }[];
+  skipped: { id: string; bookmark: Bookmark; reason: string }[];
   failed: { id: string; bookmark: Bookmark; reason: string }[];
   /** 手动停止后未处理的书签数 */
   skippedCount: number;
@@ -113,7 +123,7 @@ async function withRateLimitRetry<T>(fn: () => Promise<T>, signal?: AbortSignal)
 
 /**
  * 通用段驱动：concurrency 个 worker 反复认领处于 claimStage 的任务执行，
- * 完成推进到 doneStage，单本失败标 failed 并短路（不进后续段）。
+ * 完成推进到 doneStage，单本失败标 failed/skipped 并短路（不进后续段）。
  * 无可认领任务时：上游未结束则轮询等待，上游已结束且无余量则该 worker 退出。
  */
 async function runStage(
@@ -124,11 +134,21 @@ async function runStage(
     concurrency: number;
     run: (job: EnrichJob) => Promise<void>;
   },
-  opts: { upstreamClosed: () => boolean; signal?: AbortSignal; onSettled: () => void }
+  opts: {
+    upstreamClosed: () => boolean;
+    signal?: AbortSignal;
+    waitIfPaused?: () => Promise<void>;
+    classifyUnreachableAsSkipped?: boolean;
+    onTerminal: (job: EnrichJob) => Promise<void>;
+  }
 ): Promise<void> {
   const worker = async (): Promise<void> => {
     for (;;) {
       if (opts.signal?.aborted) return;
+      if (opts.waitIfPaused) {
+        await opts.waitIfPaused();
+        if (opts.signal?.aborted) return;
+      }
       // 认领即置 inFlight：同步扫描，单线程下无竞争
       const job = jobs.find((j) => !j.inFlight && j.stage === spec.claimStage);
       if (!job) {
@@ -139,16 +159,21 @@ async function runStage(
       job.inFlight = true;
       try {
         await spec.run(job);
-        if (!opts.signal?.aborted && job.stage !== 'failed') {
+        if (!opts.signal?.aborted && job.stage !== 'failed' && job.stage !== 'skipped') {
           job.stage = spec.doneStage;
         }
       } catch (err) {
-        job.stage = 'failed';
-        job.reason = err instanceof Error ? err.message : String(err);
+        if (opts.classifyUnreachableAsSkipped && err instanceof BookmarkUnreachableError) {
+          job.stage = 'skipped';
+          job.reason = err.message;
+        } else {
+          job.stage = 'failed';
+          job.reason = err instanceof Error ? err.message : String(err);
+        }
       } finally {
         job.inFlight = false;
-        if (job.stage === 'done' || job.stage === 'failed') {
-          opts.onSettled();
+        if (job.stage === 'done' || job.stage === 'skipped' || job.stage === 'failed') {
+          await opts.onTerminal(job);
         }
       }
     }
@@ -179,19 +204,33 @@ export async function runEnrichPipeline(
   const notifyActiveIds = () => {
     if (!options.onActiveIdsChange) return;
     const active = jobs
-      .filter((j) => startedIds.has(j.id) && j.stage !== 'done' && j.stage !== 'failed')
+      .filter(
+        (j) =>
+          startedIds.has(j.id) &&
+          j.stage !== 'done' &&
+          j.stage !== 'skipped' &&
+          j.stage !== 'failed'
+      )
       .map((j) => j.id);
     options.onActiveIdsChange(active);
   };
-  const onSettled = () => {
+
+  const onTerminal = async (job: EnrichJob) => {
+    if (job.stage === 'done' && job.updates) {
+      await options.onItemSuccess?.(job.bookmark, job.updates);
+    } else if (job.stage === 'skipped') {
+      await options.onItemSkipped?.(job.bookmark, job.reason ?? '');
+    } else if (job.stage === 'failed') {
+      await options.onItemError?.(job.bookmark, job.reason ?? '未知错误');
+    }
     settled += 1;
     notifyActiveIds();
     options.onProgress?.(settled, jobs.length);
   };
 
-  // 整批共享：生效并发 + 发射间隔 + 分类/标签上下文（原串行实现每本重读全量，这里收敛为一次）
+  // 整批共享：生效并发 + 发射间隔 + 分类/标签上下文
   const aiConcurrency = resolveActiveConcurrency(settings);
-  const sendIntervalMs = settings.aiProcessingDelay ?? 3000;
+  const sendIntervalMs = options.sendIntervalMs ?? settings.aiProcessingDelay ?? 3000;
   const [categories, allBookmarks, existingTags] = await Promise.all([
     categoryStorage.getAll(),
     bookmarkStorage.getBookmarks(),
@@ -221,7 +260,13 @@ export async function runEnrichPipeline(
         job.checkedBookmark = await assertBookmarkReachableBeforeArchiveById(job.id, settings);
       },
     },
-    { upstreamClosed: () => true, signal, onSettled }
+    {
+      upstreamClosed: () => true,
+      signal,
+      waitIfPaused: options.waitIfPaused,
+      classifyUnreachableAsSkipped: options.classifyUnreachableAsSkipped,
+      onTerminal,
+    }
   ).finally(() => {
     reachClosed = true;
   });
@@ -264,7 +309,13 @@ export async function runEnrichPipeline(
         }
       },
     },
-    { upstreamClosed: () => reachClosed, signal, onSettled }
+    {
+      upstreamClosed: () => reachClosed,
+      signal,
+      waitIfPaused: options.waitIfPaused,
+      classifyUnreachableAsSkipped: options.classifyUnreachableAsSkipped,
+      onTerminal,
+    }
   ).finally(() => {
     fetchClosed = true;
   });
@@ -283,8 +334,10 @@ export async function runEnrichPipeline(
           screenshotDataUrl: job.fetched!.screenshotDataUrl,
           finalUrl: job.fetched!.finalUrl,
         };
-        // 发射间隔 + 抖动：真实节奏 ≈ 每 interval 进 aiConcurrency 本，而非瞬时齐发
-        await sleep(sendIntervalMs * (1 - INTERVAL_JITTER + 2 * INTERVAL_JITTER * Math.random()));
+        if (sendIntervalMs > 0) {
+          // 发射间隔 + 抖动：真实节奏 ≈ 每 interval 进 aiConcurrency 本，而非瞬时齐发
+          await sleep(sendIntervalMs * (1 - INTERVAL_JITTER + 2 * INTERVAL_JITTER * Math.random()));
+        }
         if (signal?.aborted) return;
         job.analysisResult = await withRateLimitRetry(
           () => analyzeBookmarkWithAI(bookmark, { preFetchedData, cachedContext, settings }),
@@ -292,12 +345,18 @@ export async function runEnrichPipeline(
         );
       },
     },
-    { upstreamClosed: () => fetchClosed, signal, onSettled }
+    {
+      upstreamClosed: () => fetchClosed,
+      signal,
+      waitIfPaused: options.waitIfPaused,
+      classifyUnreachableAsSkipped: options.classifyUnreachableAsSkipped,
+      onTerminal,
+    }
   ).finally(() => {
     analyzeClosed = true;
   });
 
-  // ── 段 4：串行写回（单 worker：ensureTagIds 并发会建重名标签；与 AI 自动归档一致写入已归档标记） ──
+  // ── 段 4：串行写回（单 worker：ensureTagIds 并发会建重名标签；同步写入已归档标记） ──
   const writeStage = runStage(
     jobs,
     {
@@ -308,7 +367,13 @@ export async function runEnrichPipeline(
         job.updates = await writeBackEnrichResult(job.analysisResult!, { setAiArchived: true });
       },
     },
-    { upstreamClosed: () => analyzeClosed, signal, onSettled }
+    {
+      upstreamClosed: () => analyzeClosed,
+      signal,
+      waitIfPaused: options.waitIfPaused,
+      classifyUnreachableAsSkipped: options.classifyUnreachableAsSkipped,
+      onTerminal,
+    }
   );
 
   try {
@@ -319,18 +384,21 @@ export async function runEnrichPipeline(
 
   // ── 汇总：按输入顺序重排；停止后未达终态的计为 skipped ──
   const succeeded: EnrichPipelineResult['succeeded'] = [];
+  const skipped: EnrichPipelineResult['skipped'] = [];
   const failed: EnrichPipelineResult['failed'] = [];
   let skippedCount = 0;
   for (const job of jobs) {
     if (job.stage === 'done' && job.updates) {
       succeeded.push({ id: job.id, bookmark: job.bookmark, updates: job.updates });
+    } else if (job.stage === 'skipped') {
+      skipped.push({ id: job.id, bookmark: job.bookmark, reason: job.reason ?? '' });
     } else if (job.stage === 'failed') {
       failed.push({ id: job.id, bookmark: job.bookmark, reason: job.reason ?? '未知错误' });
     } else {
       skippedCount += 1;
     }
   }
-  return { succeeded, failed, skippedCount };
+  return { succeeded, skipped, failed, skippedCount };
 }
 
 /** 批量 AI 更新的前置检查：AI 未配置时给出与单本入口一致的报错 */

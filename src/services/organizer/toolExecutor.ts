@@ -21,7 +21,7 @@ import {
 import type { Bookmark, Category, Tag } from '../../types';
 import type { OrganizerAction } from '../../types/organizer';
 import { MAX_BATCH, MAX_DELETE_BATCH, MAX_ENRICH_BATCH, MAX_LIST_PAGE } from './constants';
-import { assertEnrichConfigured, runEnrichPipeline } from './enrichPipeline';
+import { assertEnrichConfigured, runEnrichPipeline } from '../enrichPipeline';
 import { resolveCategoryByPath, resolveTagByPath, collectTagSubtreeIds } from './treePaths';
 import { normalizeOverlapName, clusterNameOverlaps, type NameOverlapItem } from './overlapAnalysis';
 

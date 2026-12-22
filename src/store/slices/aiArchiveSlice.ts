@@ -1,5 +1,5 @@
 import { aiBridge } from '../../core/ai';
-import { bookmarkService } from '../../services/bookmark';
+import { runEnrichPipeline } from '../../services/enrichPipeline';
 import { screenshotService } from '../../services/screenshotService';
 import { mergeWithFilteredBookmarks } from '../actions/filterActions';
 import { tagService } from '../../services/tagService';
@@ -14,16 +14,10 @@ import {
   ensureBookmarkThumbnail,
 } from '../../utils/bookmarkAiEnrich';
 import { PAGE_CAPTURE_PREVIEW_PATCH } from '../../utils/bookmarkThumbnail';
-import { BookmarkUnreachableError } from '../../utils/linkCheckBeforeArchive';
 import { bookmarkNeedsAiArchiveRun } from '../../utils/aiArchive';
-import {
-  clearBookmarkArchivedPatch,
-  isBookmarkArchived,
-  markBookmarkArchivedPatch,
-} from '../../utils/bookmarkArchive';
 
-const MAX_CONCURRENT_ARCHIVE = 4;
 const CONCURRENT_STAGGER_MS = 500;
+let activeArchiveAbort: AbortController | null = null;
 
 export const aiArchiveInitialState = {
   enrichingBookmarkIds: [] as string[],
@@ -68,31 +62,6 @@ export const aiArchiveInitialState = {
   recoveryInfo: null as any,
 };
 
-async function waitForArchiveControl(
-  get: () => any,
-  waitMs = 0
-): Promise<'continue' | 'stopped'> {
-  let remainingMs = waitMs;
-
-  while (true) {
-    const progress = get().aiArchiveProgress;
-    if (!progress?.isActive) {
-      return 'stopped';
-    }
-
-    if (!progress.isPaused && remainingMs <= 0) {
-      return 'continue';
-    }
-
-    const stepMs = progress.isPaused ? 300 : Math.min(300, remainingMs);
-    const startedAt = Date.now();
-    await new Promise(resolve => setTimeout(resolve, stepMs));
-    if (!progress.isPaused) {
-      remainingMs -= Date.now() - startedAt;
-    }
-  }
-}
-
 async function applyAICategoryFromAnalysis(
   analysis: any,
   set: (partial: any) => void
@@ -109,6 +78,32 @@ export function createAIArchiveSlice(
   set: (partial: any) => void,
   get: () => any
 ) {
+  const applyEnrichUpdatesToStore = async (id: string, updates: Record<string, unknown>) => {
+    const currentState = get();
+    const updatedBookmarks = currentState.bookmarks.map((b: { id: string }) =>
+      b.id === id
+        ? { ...b, ...updates, updatedAt: (updates.updatedAt as number | undefined) ?? Date.now() }
+        : b
+    );
+    set(mergeWithFilteredBookmarks(get(), { bookmarks: updatedBookmarks }));
+
+    if (updates.categoryId !== undefined) {
+      const [categories, categoryStats] = await Promise.all([
+        categoryStorage.getAll(),
+        bookmarkStorage.getCategoryStats(),
+      ]);
+      set(mergeWithFilteredBookmarks(get(), {
+        categories,
+        categoryStats,
+        bookmarks: get().bookmarks,
+      }));
+    }
+
+    if (updates.tagIds !== undefined) {
+      await get().loadTags();
+    }
+  };
+
   return {
     analyzeWithAI: async (url: string, content?: string) => {
       const { settings, tags } = get();
@@ -170,7 +165,7 @@ export function createAIArchiveSlice(
     },
 
     batchAIArchiveBookmarks: async (ids: string[]) => {
-      const { settings, bookmarks, updateBookmark } = get();
+      const { settings, bookmarks } = get();
 
       const startTime = Date.now();
       const byId = new Map(bookmarks.map((b: any) => [b.id, b] as [string, any]));
@@ -275,45 +270,20 @@ export function createAIArchiveSlice(
       const succeededIds: string[] = [];
       const skippedIds: string[] = [];
       const processedIds: string[] = [];
-      const processingIds: string[] = [];
+      const settledIdSet = new Set<string>();
+      let processingIds: string[] = [];
       const startTime = Date.now();
       let lastProgressFlush = 0;
       const PROGRESS_THROTTLE_MS = 500;
 
-      const pendingUpdates = new Map<string, Partial<typeof bookmarksToProcess[0]>>();
-      const BATCH_FLUSH_SIZE = 10;
-
-      const flushPendingUpdates = async (force = false) => {
-        if (!force && pendingUpdates.size < BATCH_FLUSH_SIZE) return;
-        if (pendingUpdates.size === 0) return;
-        const updates = Array.from(pendingUpdates.entries()).map(([id, data]) => ({ id, data }));
-        pendingUpdates.clear();
-        await bookmarkService.batchUpdateBookmarks(updates);
-      };
-
-      let cachedContext: {
-        categories: any[];
-        bookmarks: any[];
-        categoryContext: any;
-        existingTags: any[];
-      } | undefined;
-      try {
-        const categories = await categoryStorage.getAll();
-        const allBookmarks = await bookmarkStorage.getBookmarks();
-        const categoryContext = buildCategoryArchiveContext({ categories, bookmarks: allBookmarks });
-        const existingTags = await tagService.getAllTags();
-        cachedContext = { categories, bookmarks: allBookmarks, categoryContext, existingTags };
-      } catch (e) {
-        console.warn('构建缓存上下文失败，将逐个构建:', e);
-      }
-
-      const addProcessing = (id: string) => {
-        processingIds.push(id);
-        set({ aiArchiveProgress: { ...get().aiArchiveProgress!, processingBookmarkId: [...processingIds] } });
-      };
-      const removeProcessing = (id: string) => {
-        const idx = processingIds.indexOf(id);
-        if (idx !== -1) processingIds.splice(idx, 1);
+      const batchIdSet = new Set<string>(bookmarksToProcess.map((b: any) => b.id));
+      const syncEnrichingIds = (activeIds: string[]) => {
+        processingIds = activeIds;
+        set((s: any) => {
+          const prev: string[] = Array.isArray(s.enrichingBookmarkIds) ? s.enrichingBookmarkIds : [];
+          const others = prev.filter((id) => !batchIdSet.has(id));
+          return { enrichingBookmarkIds: [...others, ...activeIds] };
+        });
       };
 
       const flushProgressStats = (force = false) => {
@@ -341,118 +311,97 @@ export function createAIArchiveSlice(
         });
       };
 
-      const processOne = async (bookmark: any) => {
+      const maybeSaveCheckpoint = async () => {
+        const completed = successCount + failureCount + skippedCount;
+        if (completed === 0 || completed % 10 !== 0) return;
+        const remaining = bookmarksToProcess.filter((b: any) => !settledIdSet.has(b.id));
+        await checkpointManager.saveCheckpoint({
+          sessionId,
+          currentIndex: completed,
+          totalBookmarks: bookmarksToProcess.length,
+          bookmarkQueue: remaining,
+          successCount,
+          failureCount,
+          skippedCount,
+          failedBookmarks: errors,
+          startTime,
+          isPaused: false,
+        });
+      };
+
+      const runnable: any[] = [];
+      for (const bookmark of bookmarksToProcess) {
         if (!bookmarkNeedsAiArchiveRun(bookmark)) {
           skippedCount++;
           skippedIds.push(bookmark.id);
           processedIds.push(bookmark.id);
-          flushProgressStats(true);
-          return;
+          settledIdSet.add(bookmark.id);
+        } else {
+          runnable.push(bookmark);
         }
+      }
+      if (skippedCount > 0) {
+        flushProgressStats(true);
+      }
 
-        const wasArchivedAtStart = isBookmarkArchived(bookmark);
-        addProcessing(bookmark.id);
-        flushProgressStats();
-
-        try {
-          const updates = await get().aiArchiveBookmark(bookmark.id, cachedContext);
-          if (!get().aiArchiveProgress?.isActive) {
-            removeProcessing(bookmark.id);
-            return;
-          }
-          if (updates) {
-            pendingUpdates.set(bookmark.id, updates);
-          }
-          successCount++;
-          succeededIds.push(bookmark.id);
-          processedIds.push(bookmark.id);
-          await flushPendingUpdates();
-        } catch (error) {
-          if (error instanceof BookmarkUnreachableError) {
-            console.warn(`跳过不可达链接: ${bookmark.title}`, (error as Error).message);
-            skippedCount++;
-            skippedIds.push(bookmark.id);
-            processedIds.push(bookmark.id);
-            await flushPendingUpdates(true);
-          } else {
-            console.error(`处理书签失败: ${bookmark.title}`, error);
-            failureCount++;
-            processedIds.push(bookmark.id);
-            errors.push({
-              bookmarkId: bookmark.id,
-              bookmarkTitle: bookmark.title,
-              message: error instanceof Error ? error.message : '未知错误',
-              timestamp: Date.now(),
-              retryCount: 0
-            });
-            if (!wasArchivedAtStart) {
-              pendingUpdates.set(bookmark.id, clearBookmarkArchivedPatch());
-            }
-          }
-        } finally {
-          removeProcessing(bookmark.id);
-          flushProgressStats(true);
-        }
-      };
+      const abort = new AbortController();
+      activeArchiveAbort = abort;
 
       try {
-        // 并发池：最多 MAX_CONCURRENT_ARCHIVE 并发，错开 CONCURRENT_STAGGER_MS 启动
-        let nextIndex = 0;
-        const running = new Set<Promise<void>>();
-
-        const launchNext = async (): Promise<boolean> => {
-          // 暂停等待
-          while (get().aiArchiveProgress?.isPaused && get().aiArchiveProgress?.isActive) {
-            await new Promise(r => setTimeout(r, 200));
-          }
-          if (!get().aiArchiveProgress?.isActive) return false;
-          if (nextIndex >= bookmarksToProcess.length) return false;
-
-          const bookmark = bookmarksToProcess[nextIndex++];
-          const p = processOne(bookmark).then(() => { running.delete(p); });
-          running.add(p);
-
-          // 每批启动后保存 checkpoint
-          if (nextIndex % 10 === 0) {
-            await flushPendingUpdates(true);
-            await checkpointManager.saveCheckpoint({
-              sessionId,
-              currentIndex: nextIndex,
-              totalBookmarks: bookmarksToProcess.length,
-              bookmarkQueue: bookmarksToProcess.slice(nextIndex),
-              successCount,
-              failureCount,
-              skippedCount,
-              failedBookmarks: errors,
-              startTime,
-              isPaused: false
-            });
-          }
-          return true;
-        };
-
-        // 初始启动：错开 stagger
-        while (nextIndex < MAX_CONCURRENT_ARCHIVE && nextIndex < bookmarksToProcess.length) {
-          if (!await launchNext()) break;
-          if (nextIndex < MAX_CONCURRENT_ARCHIVE && nextIndex < bookmarksToProcess.length) {
-            await new Promise(r => setTimeout(r, CONCURRENT_STAGGER_MS));
-          }
+        if (runnable.length > 0) {
+          await runEnrichPipeline(runnable, settings, {
+            signal: abort.signal,
+            classifyUnreachableAsSkipped: true,
+            sendIntervalMs: settings.aiProcessingDelay === 0 ? 0 : CONCURRENT_STAGGER_MS,
+            waitIfPaused: async () => {
+              while (get().aiArchiveProgress?.isPaused && get().aiArchiveProgress?.isActive) {
+                await new Promise((r) => setTimeout(r, 200));
+              }
+            },
+            onActiveIdsChange: (activeIds) => {
+              syncEnrichingIds(activeIds);
+              flushProgressStats();
+            },
+            onItemSuccess: async (bookmark, updates) => {
+              if (!get().aiArchiveProgress?.isActive || abort.signal.aborted) return;
+              await applyEnrichUpdatesToStore(bookmark.id, updates as Record<string, unknown>);
+              successCount++;
+              succeededIds.push(bookmark.id);
+              processedIds.push(bookmark.id);
+              settledIdSet.add(bookmark.id);
+              flushProgressStats(true);
+              await maybeSaveCheckpoint();
+            },
+            onItemSkipped: async (bookmark, reason) => {
+              if (!get().aiArchiveProgress?.isActive || abort.signal.aborted) return;
+              console.warn(`跳过不可达链接: ${bookmark.title}`, reason);
+              skippedCount++;
+              skippedIds.push(bookmark.id);
+              processedIds.push(bookmark.id);
+              settledIdSet.add(bookmark.id);
+              flushProgressStats(true);
+              await maybeSaveCheckpoint();
+            },
+            onItemError: async (bookmark, reason) => {
+              if (!get().aiArchiveProgress?.isActive || abort.signal.aborted) return;
+              console.error(`处理书签失败: ${bookmark.title}`, reason);
+              failureCount++;
+              processedIds.push(bookmark.id);
+              settledIdSet.add(bookmark.id);
+              errors.push({
+                bookmarkId: bookmark.id,
+                bookmarkTitle: bookmark.title,
+                message: reason || '未知错误',
+                timestamp: Date.now(),
+                retryCount: 0,
+              });
+              flushProgressStats(true);
+              await maybeSaveCheckpoint();
+            },
+          });
         }
 
-        // 持续补充：每当有任务完成就启动新的
-        while (running.size > 0) {
-          await Promise.race(running);
-          if (!get().aiArchiveProgress?.isActive) break;
-          while (running.size < MAX_CONCURRENT_ARCHIVE) {
-            if (!await launchNext()) break;
-            await new Promise(r => setTimeout(r, CONCURRENT_STAGGER_MS));
-          }
-        }
-
-        await Promise.all(running);
-        await flushPendingUpdates(true);
-
-        if (!get().aiArchiveProgress?.isActive) return;
+        if (!get().aiArchiveProgress?.isActive || abort.signal.aborted) return;
 
         const duration = Date.now() - startTime;
         const finalResult = {
@@ -461,9 +410,10 @@ export function createAIArchiveSlice(
           failureCount,
           skippedCount,
           errors,
-          duration
+          duration,
         };
 
+        syncEnrichingIds([]);
         set({
           aiArchiveProgress: {
             ...get().aiArchiveProgress!,
@@ -474,10 +424,10 @@ export function createAIArchiveSlice(
             failureCount,
             skippedCount,
             completedCount: successCount + failureCount + skippedCount,
-            errors
+            errors,
           },
           lastBatchResult: finalResult,
-          selectedBookmarks: []
+          selectedBookmarks: [],
         });
 
         await checkpointManager.clearCheckpoint();
@@ -498,20 +448,18 @@ export function createAIArchiveSlice(
           get().loadBookmarks({ silent: true }),
           get().loadCategories(),
         ]);
-
       } catch (error) {
         console.error('批量归档过程中发生错误:', error);
-
-        await flushPendingUpdates(true);
+        syncEnrichingIds([]);
 
         set({
           aiArchiveProgress: {
             ...get().aiArchiveProgress!,
             isActive: false,
             processingBookmarkId: [],
-            failureCount: failureCount + 1
+            failureCount: failureCount + 1,
           },
-          error: error instanceof Error ? error.message : '批量归档过程中发生未知错误'
+          error: error instanceof Error ? error.message : '批量归档过程中发生未知错误',
         });
 
         notificationManager.showError(
@@ -520,6 +468,10 @@ export function createAIArchiveSlice(
         );
 
         throw error;
+      } finally {
+        if (activeArchiveAbort === abort) {
+          activeArchiveAbort = null;
+        }
       }
     },
 
@@ -547,29 +499,7 @@ export function createAIArchiveSlice(
           cachedContext,
         });
 
-        const state = get();
-        const updatedBookmarks = state.bookmarks.map((b: any) =>
-          b.id === id
-            ? { ...b, ...updates, updatedAt: updates.updatedAt ?? Date.now() }
-            : b
-        );
-        set(mergeWithFilteredBookmarks(get(), { bookmarks: updatedBookmarks }));
-
-        if (updates.categoryId !== undefined) {
-          const [categories, categoryStats] = await Promise.all([
-            categoryStorage.getAll(),
-            bookmarkStorage.getCategoryStats(),
-          ]);
-          set(mergeWithFilteredBookmarks(get(), {
-            categories,
-            categoryStats,
-            bookmarks: get().bookmarks,
-          }));
-        }
-
-        if (updates.tagIds !== undefined) {
-          await get().loadTags();
-        }
+        await applyEnrichUpdatesToStore(id, updates as Record<string, unknown>);
 
         return updates;
       } catch (error) {
@@ -647,10 +577,12 @@ export function createAIArchiveSlice(
     cancelArchive: async () => {
       const state = get();
       if (state.aiArchiveProgress?.isActive) {
+        activeArchiveAbort?.abort();
         screenshotService.cancel();
         await checkpointManager.clearCheckpoint();
 
         set({
+          enrichingBookmarkIds: [],
           aiArchiveProgress: {
             isActive: false,
             isPaused: false,
